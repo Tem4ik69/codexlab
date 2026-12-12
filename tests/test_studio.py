@@ -9,6 +9,7 @@ import sqlite3
 
 from app.import_sqlite import ImportRefused, import_folder
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from typing import Any, Callable
@@ -902,7 +903,8 @@ class ClaudeLimitsConfigCase(unittest.TestCase):
         from app.main import studio_llm
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp), claude_daily_calls=1, claude_timeout=150)
-        notifier = Notifier(cfg, None, None)                                    # type: ignore[arg-type]
+        storage = types.SimpleNamespace(db=None)                                # Notifier берёт storage.db для /forget
+        notifier = Notifier(cfg, storage, None)                                 # type: ignore[arg-type]
         factory = studio_llm(cfg, notifier.alert)
         self.assertEqual((factory.budget.limit, factory.timeout), (1, 150))
         factory.budget.take()                                                   # потолок — тревога в очередь Telegram
