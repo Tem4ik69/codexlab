@@ -133,6 +133,20 @@ class PipelineCase(unittest.IsolatedAsyncioTestCase):
     def studio(self, llm: RecordingLLM) -> Studio:
         return Studio(self.store, lambda: llm)
 
+    async def test_calls_since_restores_daily_budget(self) -> None:
+        old = await self.store.create_project(BRIEF, "old")
+        fresh = await self.store.create_project(BRIEF, "fresh")
+        await self.store.add_cost(old.id, 30, 0.5)
+        await self.store.add_cost(fresh.id, 12, 0.2)
+        await self.store.update(fresh.id, status="done")
+        since = (await self.store.get(fresh.id)).updated_at
+        await self.db_backdate(old.id)
+        self.assertEqual(await self.store.calls_since(since), 12)              # вчерашний проект не считается
+
+    async def db_backdate(self, project_id: int) -> None:
+        await self.store._run(lambda conn: conn.execute("UPDATE projects SET updated_at = %s WHERE id = %s",
+                                                        ("2000-01-01T00:00:00+00:00", project_id)))
+
     async def test_full_run_debate_tasks_and_publish(self) -> None:
         llm = RecordingLLM()
         project = await self.store.create_project(BRIEF, "bodom-coffee", chat_id=7)
@@ -477,143 +491,270 @@ if __name__ == "__main__":
     unittest.main()
 
 
+OK_TEXT = '{"message": "Привет", "score": 9}'
+
+
+def http_error(status: int, headers: dict[str, str] | None = None) -> Exception:
+    import anthropic
+    import httpx2
+    response = httpx2.Response(status, headers=headers or {}, request=httpx2.Request("POST", "https://x"))
+    kind = {429: anthropic.RateLimitError, 500: anthropic.InternalServerError}.get(status, anthropic.APIStatusError)
+    return kind(f"ошибка {status}", response=response, body=None)
+
+
+def timeout_error() -> Exception:
+    import anthropic
+    import httpx2
+    return anthropic.APITimeoutError(request=httpx2.Request("POST", "https://x"))
+
+
+def connection_error() -> Exception:
+    import anthropic
+    import httpx2
+    return anthropic.APIConnectionError(request=httpx2.Request("POST", "https://x"))
+
+
+def utc(text: str):
+    from datetime import datetime
+    return datetime.fromisoformat(text)
+
+
 class ClaudeCase(unittest.IsolatedAsyncioTestCase):
     """Запрос к Claude собирается правильно, а сбои превращаются в запасной ответ, а не в падение."""
 
-    def fake(self, text: str = '{"message": "Привет", "score": 9}', stop: str = "end_turn", error: Exception | None = None):
+    def fake(self, *outcomes: Any, stop: str = "end_turn"):
+        """Клиент-заглушка: каждый запрос берёт следующий исход — текст ответа или исключение (последний повторяется)."""
         calls: list[dict] = []
+        plan = list(outcomes) or [OK_TEXT]
 
         class Usage:
             input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens = 1000, 200, 0, 0
 
-        class Block:
-            type = "text"
-
-        class Response:
-            content, stop_reason, usage = [Block()], stop, Usage()
-
-        Block.text = text
-
         class Messages:
             async def create(self, **kwargs):
                 calls.append(kwargs)
-                if error:
-                    raise error
-                return Response()
+                outcome = plan[min(len(calls), len(plan)) - 1]
+                if isinstance(outcome, Exception):
+                    raise outcome
+                block = type("Block", (), {"type": "text", "text": outcome})()
+                return type("Response", (), {"content": [block], "stop_reason": stop, "usage": Usage()})()
 
         class Client:
             class beta:
                 messages = Messages()
         return Client(), calls
 
-    async def test_request_shape_and_cost(self) -> None:
+    @staticmethod
+    def ask(llm: Any) -> Any:
+        from app.studio.llm import obj, STR
+        return llm.json(system="", prompt="секретный промпт", schema=obj(message=STR), effort="low",
+                        offline=lambda: {"message": "офлайн"})
+
+    def llm(self, client: Any, **kw: Any) -> Any:
+        from app.studio.llm import ClaudeLLM
+        llm = ClaudeLLM(client=client, **kw)
+        llm.retry_delay = 0
+        return llm
+
+    async def test_request_shape_cost_and_latency_log(self) -> None:
         from app.studio.llm import ClaudeLLM, obj, INT, STR
         client, calls = self.fake()
         llm = ClaudeLLM("claude-opus-5-5", client=client)
         schema = obj(message=STR, score=INT)
-        result = await llm.json(system="sys", prompt="p", schema=schema, effort="low", offline=lambda: {"message": "офлайн"})
+        with self.assertLogs("site.studio.llm", "INFO") as logs:
+            result = await llm.json(system="sys", prompt="секретный промпт", schema=schema, effort="low",
+                                    offline=lambda: {"message": "офлайн"})
         self.assertEqual(result, {"message": "Привет", "score": 9})
         sent = calls[0]
         self.assertEqual(sent["model"], "claude-opus-5-5")
         self.assertEqual(sent["thinking"], {"type": "adaptive"})
         self.assertEqual(sent["output_config"], {"effort": "low", "format": {"type": "json_schema", "schema": schema}})
         self.assertEqual((sent["fallbacks"], sent["betas"]), ("default", ["server-side-fallback-2026-07-01"]))
+        self.assertEqual((sent["timeout"].read, sent["timeout"].connect), (180, 10))   # ответ — долго, подключение — быстро
         self.assertAlmostEqual(llm.usage.cost_usd, (1000 * 4 + 200 * 20) / 1_000_000)
+        self.assertTrue(any("ответ за" in line for line in logs.output))                 # время ответа — в журнал
+        self.assertFalse(any("секретный" in line for line in logs.output))               # промпт — нет
 
-    async def test_failures_fall_back(self) -> None:
-        import anthropic
-        from app.studio.llm import ClaudeLLM, obj, STR
-        offline = lambda: {"message": "офлайн"}
-        for client, _ in (self.fake(stop="refusal"), self.fake(text="не json"),
-                          self.fake(error=anthropic.APIConnectionError(request=__import__("httpx2").Request("POST", "https://x")))):
-            llm = ClaudeLLM(client=client)
-            self.assertEqual(await llm.json(system="", prompt="", schema=obj(message=STR), effort="low", offline=offline), {"message": "офлайн"})
-            self.assertEqual(llm.usage.fallbacks, 1)
+    async def test_refusal_and_bad_json_fall_back_without_retry(self) -> None:
+        for client, calls in (self.fake(stop="refusal"), self.fake("не json")):
+            llm = self.llm(client)
+            self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+            self.assertEqual((len(calls), llm.usage.fallbacks), (1, 1))
+
+    async def test_project_limit_is_not_counted_as_call(self) -> None:
         client, calls = self.fake()
-        llm = ClaudeLLM(client=client, max_calls=1)
-        await llm.json(system="", prompt="", schema=obj(message=STR), effort="low", offline=offline)
-        self.assertEqual(await llm.json(system="", prompt="", schema=obj(message=STR), effort="low", offline=offline), {"message": "офлайн"})
-        self.assertEqual(len(calls), 1)                                              # бюджет проекта не превышен
+        llm = self.llm(client, max_calls=1)
+        await self.ask(llm)
+        self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((llm.usage.calls, llm.usage.refused), (1, 1))
 
-    async def test_timeout_is_set_and_falls_back(self) -> None:
+    async def test_timeout_is_not_retried(self) -> None:
+        client, calls = self.fake(timeout_error())
+        llm = self.llm(client)
+        self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+        self.assertEqual(len(calls), 1)                                         # долгий ответ не оплачиваем дважды
+        self.assertEqual((llm.usage.timeouts, llm.usage.fallbacks), (1, 1))
+
+    async def test_429_5xx_and_disconnect_retried_once(self) -> None:
+        for error in (http_error(429), http_error(500), connection_error()):
+            with self.subTest(error=type(error).__name__):
+                client, calls = self.fake(error)
+                llm = self.llm(client)
+                self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+                self.assertEqual((len(calls), llm.usage.calls), (2, 2))         # один повтор, не больше
+                client, calls = self.fake(error, OK_TEXT)
+                self.assertEqual(await self.ask(self.llm(client)), {"message": "Привет", "score": 9})
+        client, calls = self.fake(http_error(400))                              # ошибка запроса — повтор бесполезен
+        await self.ask(self.llm(client))
+        self.assertEqual(len(calls), 1)
+
+    async def test_real_sdk_does_not_retry_by_itself(self) -> None:
         import anthropic
         import httpx2
         from unittest import mock
-        from app.studio.llm import MAX_RETRIES, ClaudeLLM, obj, STR
-        offline = lambda: {"message": "офлайн"}
-        # без своего клиента: SDK получает таймаут и число повторов, а не ждёт по 10 минут трижды
-        with mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-test"}):
-            sdk = ClaudeLLM(timeout=150)._client
-        self.assertEqual((sdk.timeout, sdk.max_retries), (150, MAX_RETRIES))
-        self.assertLessEqual(MAX_RETRIES, 1)
-        # таймаут уходит в каждый запрос; ответ SDK «не дождались» — запасной ответ и отметка в счётчике
-        client, calls = self.fake(error=anthropic.APITimeoutError(request=httpx2.Request("POST", "https://x")))
-        llm = ClaudeLLM(client=client, timeout=150)
-        self.assertEqual(await llm.json(system="", prompt="", schema=obj(message=STR), effort="low", offline=offline), {"message": "офлайн"})
-        self.assertEqual(calls[0]["timeout"], 150)
-        self.assertEqual((llm.usage.timeouts, llm.usage.fallbacks), (1, 1))
-        # непредвиденный сбой SDK (например, нет ключа — заголовок не собрался) не роняет агента
-        client, _ = self.fake(error=TypeError("auth"))
-        llm = ClaudeLLM(client=client)
-        self.assertEqual(await llm.json(system="", prompt="", schema=obj(message=STR), effort="low", offline=offline), {"message": "офлайн"})
-        self.assertEqual(llm.deadline, 150 * (MAX_RETRIES + 1) + 30)          # страховка: все попытки и запас
+        from app.studio.llm import ClaudeLLM
+        requests: list[int] = []
+        status = [429]
+
+        def handler(request: Any) -> Any:
+            requests.append(1)
+            if status[0] == 0:
+                raise httpx2.ReadTimeout("долго", request=request)
+            return httpx2.Response(status[0], headers={"retry-after": "0"}, json={"type": "error", "error": {"type": "x", "message": "x"}})
+        real = anthropic.AsyncAnthropic
+        sdk = lambda **kw: real(api_key="sk-test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)), **kw)
+        with mock.patch.object(anthropic, "AsyncAnthropic", sdk):
+            llm = ClaudeLLM()
+        self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+        self.assertEqual(len(requests), 2)                                      # 429: наш единственный повтор
+        requests.clear()
+        status[0] = 0
+        self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+        self.assertEqual(len(requests), 1)                                      # таймаут: SDK не повторяет
+        self.assertEqual(llm.usage.timeouts, 1)
 
     async def test_hanging_call_is_cut_by_deadline(self) -> None:
-        from app.studio.llm import ClaudeLLM, obj, STR
-
         class Messages:
             async def create(self, **kwargs):
-                await asyncio.sleep(3600)                                           # SDK завис и сам не сдаётся
+                await asyncio.sleep(3600)                                       # SDK завис и сам не сдаётся
 
         class Client:
             class beta:
                 messages = Messages()
-        llm = ClaudeLLM(client=Client(), timeout=150)
+        llm = self.llm(Client())
         llm.deadline = 0.05
-        result = await asyncio.wait_for(llm.json(system="", prompt="", schema=obj(message=STR), effort="low",
-                                                 offline=lambda: {"message": "офлайн"}), 5)
-        self.assertEqual(result, {"message": "офлайн"})
+        self.assertEqual(await asyncio.wait_for(self.ask(llm), 5), {"message": "офлайн"})
         self.assertEqual((llm.usage.timeouts, llm.usage.fallbacks), (1, 1))
 
+    async def test_unexpected_error_counted_logged_and_alerted_once_a_day(self) -> None:
+        from app.studio.llm import LLMFactory
+        alerts: list[str] = []
+        client, calls = self.fake(TypeError("нет ключа"))
+        factory = LLMFactory(make_client=lambda: client, on_alert=alerts.append)
+        now = [utc("2026-12-12T10:00:00+00:00")]
+        factory.crash_alarm.clock = lambda: now[0]
+        factory.breaker.failures = 100                                          # выключатель проверяется отдельно
+        llm = factory()
+        with self.assertLogs("site.studio.llm", "WARNING") as logs:
+            self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+        self.assertTrue(any(r.exc_info for r in logs.records))                  # трассировка — в журнал
+        await self.ask(llm)
+        self.assertEqual((llm.usage.crashes, len(calls), len(alerts)), (2, 2, 1))  # без повтора, тревога одна
+        now[0] = utc("2026-12-13T10:00:00+00:00")
+        await self.ask(factory())
+        self.assertEqual(len(alerts), 2)                                        # новые сутки — снова
+
+    async def test_breaker_pauses_all_projects_after_three_failures(self) -> None:
+        from app.studio.llm import LLMFactory
+        alerts: list[str] = []
+        client, calls = self.fake(timeout_error())
+        factory = LLMFactory(make_client=lambda: client, on_alert=alerts.append)
+        clock = [1000.0]
+        factory.breaker.clock = lambda: clock[0]
+        first, second = factory(), factory()
+        for llm in (first, second, first):
+            await self.ask(llm)
+        self.assertEqual((len(calls), len(alerts)), (3, 1))
+        self.assertEqual(await self.ask(factory()), {"message": "офлайн"})      # пауза: запрос не уходит
+        self.assertEqual(len(calls), 3)
+        clock[0] += 600                                                         # пауза кончилась — запросы снова идут
+        await self.ask(second)
+        self.assertEqual((len(calls), len(alerts)), (4, 1))
+
+    async def test_success_resets_breaker(self) -> None:
+        from app.studio.llm import LLMFactory
+        alerts: list[str] = []
+        client, calls = self.fake(timeout_error(), timeout_error(), OK_TEXT, timeout_error(), timeout_error(), OK_TEXT)
+        factory = LLMFactory(make_client=lambda: client, on_alert=alerts.append)
+        llm = factory()
+        for _ in range(6):
+            await self.ask(llm)
+        self.assertEqual((len(calls), alerts), (6, []))
+        self.assertFalse(factory.breaker.blocked())
+
     async def test_daily_budget_caps_all_projects_and_alerts(self) -> None:
-        from app.studio.llm import LLMFactory, obj, STR
+        from app.studio.llm import LLMFactory
         alerts: list[str] = []
         client, calls = self.fake()
         factory = LLMFactory(make_client=lambda: client, daily_calls=5, on_alert=alerts.append)
-        day = ["2026-12-12"]
-        factory.budget.today = lambda: day[0]
-        ask = lambda llm: llm.json(system="", prompt="", schema=obj(message=STR), effort="low", offline=lambda: {"message": "офлайн"})
+        now = [utc("2026-12-12T10:00:00+00:00")]
+        factory.budget.clock = lambda: now[0]
         first, second = factory(), factory()                                    # два проекта, разные пользователи
         for _ in range(3):
-            await ask(first)
+            await self.ask(first)
         self.assertEqual(alerts, [])
-        await ask(second)                                                       # 4 из 5 — 80 %
+        await self.ask(second)                                                  # 4 из 5 — 80 %
         self.assertEqual(len(alerts), 1)
         self.assertIn("80 %", alerts[0])
-        await ask(second)                                                       # 5 из 5 — потолок
-        self.assertEqual(len(alerts), 2)
+        await self.ask(second)                                                  # 5 из 5 — потолок
         self.assertIn("исчерпан", alerts[1])
-        self.assertEqual(await ask(first), {"message": "офлайн"})               # дальше Claude не зовём
-        self.assertEqual(await ask(factory()), {"message": "офлайн"})
-        self.assertEqual((len(calls), len(alerts)), (5, 2))                     # тревога — один раз
-        self.assertEqual(first.usage.fallbacks, 1)
-        day[0] = "2026-12-13"                                                   # новые сутки — бюджет снова есть
-        self.assertEqual(await ask(first), {"message": "Привет", "score": 9})
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(await self.ask(first), {"message": "офлайн"})
+        self.assertEqual(await self.ask(factory()), {"message": "офлайн"})
+        self.assertEqual((len(calls), len(alerts)), (5, 2))                     # create не вызывался, тревога — одна
+        self.assertEqual((first.usage.calls, first.usage.refused), (3, 1))     # отказ — не вызов и не стоимость
 
-    async def test_daily_budget_off_by_default_and_alert_errors_ignored(self) -> None:
-        from app.studio.llm import DailyBudget, LLMFactory, obj, STR
+    async def test_daily_budget_resets_at_tashkent_midnight(self) -> None:
+        from app.studio.llm import DailyBudget, day_start_utc, tashkent_day
+        self.assertEqual(tashkent_day(utc("2026-12-12T18:59:00+00:00")), "2026-12-12")
+        self.assertEqual(tashkent_day(utc("2026-12-12T19:30:00+00:00")), "2026-12-13")
+        self.assertEqual(day_start_utc(utc("2026-12-12T19:30:00+00:00")), "2026-12-12T19:00:00+00:00")
+        now = [utc("2026-12-12T18:59:00+00:00")]
+        budget = DailyBudget(1, clock=lambda: now[0])
+        self.assertTrue(budget.take())
+        self.assertFalse(budget.take())
+        now[0] = utc("2026-12-12T19:30:00+00:00")                               # в Ташкенте уже 13-е, 00:30
+        self.assertTrue(budget.take())
+
+    def test_restore_from_database_count(self) -> None:
+        from app.studio.llm import DailyBudget
+        alerts: list[str] = []
+        budget = DailyBudget(5, alerts.append)
+        budget.restore(4)                                                       # 80 % пройдено до перезапуска — без тревоги
+        self.assertEqual(alerts, [])
+        self.assertTrue(budget.take())
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("исчерпан", alerts[0])
+        self.assertFalse(budget.take())
+        over = DailyBudget(5)
+        over.restore(12)
+        self.assertFalse(over.take())
+
+    async def test_daily_budget_off_by_default(self) -> None:
+        from app.studio.llm import LLMFactory
         client, calls = self.fake()
         llm = LLMFactory(make_client=lambda: client)()
         for _ in range(3):
-            await llm.json(system="", prompt="", schema=obj(message=STR), effort="low", offline=lambda: {"message": "офлайн"})
+            await self.ask(llm)
         self.assertEqual((len(calls), llm.usage.fallbacks), (3, 0))
+
+    def test_alerts_are_safe_and_not_duplicated(self) -> None:
+        from app.studio.llm import DailyBudget
 
         def broken(text: str) -> None:
             raise RuntimeError("Telegram лежит")
         budget = DailyBudget(1, broken)
         self.assertTrue(budget.take())                                          # сломанная тревога не мешает вызову
-        self.assertFalse(budget.take())
         alerts: list[str] = []
         budget = DailyBudget(1, alerts.append)
         budget.take()
@@ -631,7 +772,7 @@ class ClaudeLimitsConfigCase(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True), mock.patch("app.config.load_env_file"):
                 return Config.from_env()
         cfg = load()
-        self.assertEqual((cfg.claude_timeout, cfg.claude_daily_calls), (150, 0))          # по умолчанию потолка нет
+        self.assertEqual((cfg.claude_timeout, cfg.claude_daily_calls), (180, 0))          # по умолчанию потолка нет
         cfg = load(CLAUDE_TIMEOUT="120", CLAUDE_DAILY_CALLS="800")
         self.assertEqual((cfg.claude_timeout, cfg.claude_daily_calls), (120, 800))
         for bad in ({"CLAUDE_TIMEOUT": "600"}, {"CLAUDE_TIMEOUT": "60"}, {"CLAUDE_DAILY_CALLS": "-1"}, {"CLAUDE_DAILY_CALLS": "много"}):

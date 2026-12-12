@@ -55,7 +55,7 @@ class Config:
     claude_enabled: bool = False         # есть ANTHROPIC_API_KEY — агенты думают через Claude, иначе офлайн-режим
     studio_model: str = "claude-opus-5-5"
     studio_max_calls: int = 120          # предел вызовов Claude на один проект: защита бюджета
-    claude_timeout: int = 150            # секунд ждать ответа Claude на одну попытку (120–180)
+    claude_timeout: int = 180            # секунд ждать ответа Claude на одну попытку (120–180)
     claude_daily_calls: int = 0          # общий дневной потолок вызовов Claude на процесс; 0 — без потолка
     studio_daily_limit: int = 2          # новых сайтов в сутки на одного пользователя (администраторам — без предела)
     studio_concurrency: int = 1          # сколько сайтов собирается одновременно
@@ -189,7 +189,7 @@ class Config:
             claude_enabled=bool(env("ANTHROPIC_API_KEY", "").strip()) and env("STUDIO_OFFLINE", "0").strip() in ("0", ""),
             studio_model=env("STUDIO_MODEL", "claude-opus-5-5").strip() or "claude-opus-5-5",
             studio_max_calls=number("STUDIO_MAX_CALLS", 120, 10, 1000),
-            claude_timeout=number("CLAUDE_TIMEOUT", 150, 120, 180),
+            claude_timeout=number("CLAUDE_TIMEOUT", 180, 120, 180),
             claude_daily_calls=number("CLAUDE_DAILY_CALLS", 0, 0, 100000),
             studio_daily_limit=number("STUDIO_DAILY_LIMIT", 2, 0, 100),
             studio_concurrency=number("STUDIO_CONCURRENCY", 1, 1, 8),
