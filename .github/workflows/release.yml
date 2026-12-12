@@ -254,10 +254,10 @@ jobs:
             printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
             # Ключ машины сменился (новая машина, переустановка) — понятная
             # подсказка; другие сбои входа покажут следующие шаги
-            for host in web admin; do
-              if out=$(ssh -o BatchMode=yes "$host" true 2>&1); then continue; fi
+            for machine in web admin; do
+              if out=$(ssh -o BatchMode=yes "$machine" true 2>&1); then continue; fi
               if [[ "$out" == *"Host key verification failed"* ]]; then
-                echo "::error::Ключи машин сменились ($host): удалите переменную PROD_KNOWN_HOSTS и запустите релиз с галочкой «подготовить машины» — новое значение будет в сводке."
+                echo "::error::Ключи машин сменились ($machine): удалите переменную PROD_KNOWN_HOSTS и запустите релиз с галочкой «подготовить машины» — новое значение будет в сводке."
                 exit 1
               fi
             done
