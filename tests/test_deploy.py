@@ -75,6 +75,27 @@ class WorkflowsCase(unittest.TestCase):
         self.assertNotEqual(run("tem4ik", "refs/heads/uzcloud"), 0)          # часть логина не считается
 
 
+class ReleaseFilesCase(unittest.TestCase):
+    """Файлы выкладки у каждой версии свои; Caddyfile проверяется до машины."""
+
+    def test_release_runs_scripts_of_its_version(self):
+        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("/opt/codexlab/releases/$TAG", text)
+        for script in ("release.sh admin", "release.sh web", "backup.sh db release"):
+            self.assertIn(f"/opt/codexlab/releases/$TAG/{script}", text)
+        self.assertNotIn("/opt/codexlab/deploy/release.sh", text)  # по ссылке — скрипт прежней версии
+
+    def test_caddy_mounts_checked_caddyfile(self):
+        compose = (UZCLOUD / "compose.web.yml").read_text(encoding="utf-8")
+        self.assertIn("/caddy:/etc/caddy:ro", compose)
+        self.assertNotIn("./caddy:/etc/caddy", compose)         # не каталог версии: туда кладётся непроверенный
+        self.assertIn("healthcheck:", compose.split("  web:")[0])  # Caddy — в проверке здоровья релиза
+
+    def test_caddyfile_validated_in_ci(self):
+        self.assertIn("caddy validate", (WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))
+        self.assertIn("caddy validate", (UZCLOUD / "release.sh").read_text(encoding="utf-8"))
+
+
 class PingHandler(BaseHTTPRequestHandler):
     hits: list[tuple[str, str]] = []
 

@@ -4,8 +4,8 @@
 # первой (README рядом).
 #
 # Выкладывает кнопка релиза (release.sh admin). Посмотреть на машине:
-#   cd /opt/codexlab/deploy && docker compose -p codexlab -f compose.admin.yml \
-#       --env-file ../env/compose.env ps
+#   docker compose -p codexlab -f /opt/codexlab/deploy/compose.admin.yml \
+#       --env-file /opt/codexlab/env/compose.env ps
 #
 # Сеть — машины (network_mode: host): порты открывает и закрывает ufw.
 # Опубликованные порты Docker обошли бы ufw. Снаружи машину не видно, а

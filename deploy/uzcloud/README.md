@@ -28,7 +28,7 @@
 | Файл | Что |
 | --- | --- |
 | `bootstrap.sh` | подготовка чистой машины: Docker, файрвол, SSH по ключу, пользователь `deploy` |
-| `release.sh` | выкладка версии на машину: запуск, ожидание здоровья, откат к прежней версии |
+| `release.sh` | выкладка версии на машину: проверка Caddyfile и версии PostgreSQL, запуск, ожидание здоровья, откат к прежней версии (образ и файлы выкладки) |
 | `backup.sh` | копии базы в хранилище (ночью) и проверка восстановления (утром) |
 | `compose.web.yml` | машина сайта: Caddy и сайт `ROLE=web` |
 | `compose.admin.yml` | машина админки: PostgreSQL и сайт `ROLE=admin` |
@@ -36,8 +36,16 @@
 | `caddy/Caddyfile` | какие адреса Caddy передаёт на машину админки; список сверяет проверка `tests/test_roles.py` |
 | `../../.github/workflows/release.yml` | кнопка релиза: Actions → release → Run workflow |
 
-На машинах всё лежит в `/opt/codexlab`: `deploy/` — эти файлы (их привозит кнопка релиза), `env/` — настройки
-и пароли (права 700), `pg/` — база, `backup/` — три последние ночные копии и журнал копий.
+На машинах всё лежит в `/opt/codexlab`:
+
+| Папка | Что |
+| --- | --- |
+| `releases/<версия>/` | эти файлы — у каждой версии свои (их привозит кнопка релиза); остаются версии, чьи образы на машине (для отката), и `before-…` — папка `deploy` до первой выкладки с каталогами версий |
+| `deploy` | ссылка на каталог работающей версии; переключается только после удачной выкладки, по ней ходит расписание копий |
+| `caddy/` | машина сайта: `Caddyfile` в работе (только проверенный `caddy validate`) и `Caddyfile.prev` — прежний |
+| `env/` | настройки и пароли (права 700) |
+| `pg/` | база (`pg/<основная версия PostgreSQL>/docker`) |
+| `backup/` | три последние ночные копии и журнал копий (`backup.log`, больше мегабайта — в `backup.log.1`) |
 
 Сеть у контейнеров — сеть машины (`network_mode: host`): порты закрывает `ufw`. Опубликованные порты Docker
 обошли бы `ufw`, поэтому их нет.
@@ -90,17 +98,26 @@ Actions → release → Run workflow, ветка — та, что выклады
 Выкладывается последний коммит ветки, и только если на нём прошли автотесты. Жать могут только логины из
 `RELEASE_ACTORS`, и только из ветки `RELEASE_BRANCH`.
 
-1. Образ собирается в GitHub и загружается на обе машины; файлы выкладки и настройки из секретов — туда же.
+1. Образ собирается в GitHub и загружается на обе машины; файлы выкладки — в `releases/<версия>`, настройки
+   из секретов — туда же.
 2. Копия базы в хранилище с меткой `release`. Не снялась — релиз останавливается, ничего не тронуто.
-3. **Машина админки**: база, схема, админка, копии в расписании.
-4. **Машина сайта**: пароль базы переносится с машины админки (мимо журнала), сайт, Caddy перечитывает
-   `Caddyfile`.
+3. **Машина админки**: версия PostgreSQL образа сверяется с данными на диске (другая основная версия —
+   релиз останавливается: она подняла бы пустую базу), база, схема, админка, копии в расписании.
+4. **Машина сайта**: пароль базы переносится с машины админки (мимо журнала); новый `Caddyfile` проверяется
+   (`caddy validate`) — не проходит, релиз останавливается, сайт не тронут; сайт и Caddy, Caddy перечитывает
+   `Caddyfile`. Не принял — на диске и в работе остаётся прежний.
 5. Проверка снаружи: страницы, роль `web`, адрес админки доходит до машины админки, на репетиции —
    заголовок `X-Robots-Tag: noindex` (поисковики не берут второй адрес).
 6. Запись в Environments → production: следующий релиз покажет в сводке, какие PR вошли.
 
-Не поднялась новая версия на машине — `release.sh` возвращает прежнюю, релиз красный. Машина админки
-упала — машину сайта релиз уже не трогает.
+Не поднялась новая версия на машине — `release.sh` возвращает прежнюю вместе с её файлами выкладки (compose и
+`Caddyfile`), релиз красный. Машина админки упала — машину сайта релиз уже не трогает. `Caddyfile` проверяет
+и CI (`tests.yml`, тем же образом Caddy) — битый файл до кнопки релиза не доходит.
+
+**Новая основная версия PostgreSQL** (18 → 19): образ держит данные в `pg/<версия>/docker`, и новая версия
+подняла бы пустую базу рядом со старой. Поэтому `release.sh` такой релиз останавливает. Переход — отдельной
+работой: копия (`backup.sh db`), новая версия в `compose.admin.yml`, `backup.sh` и `tests.yml`, восстановление
+из копии в новую базу (раздел «Восстановление»), сверка числа строк.
 
 Порядок — всегда сначала машина админки: она меняет схему базы, а машина сайта ещё минуту-другую работает на
 прежнем коде. Поэтому шаг схемы (`MIGRATIONS` в `app/db.py`) только добавляет — таблицы, столбцы со значением
@@ -128,13 +145,26 @@ cron не сработал — тревогу поднимает сам Healthch
 ```bash
 cd /opt/codexlab/backup
 gpg --decrypt codexlab-ГГГГ-ММ-ДД.dump.gpg > codexlab.dump          # спросит BACKUP_PASSPHRASE
-C="docker compose -p codexlab -f ../deploy/compose.admin.yml --env-file ../env/compose.env"
+C="docker compose -p codexlab -f /opt/codexlab/deploy/compose.admin.yml --env-file /opt/codexlab/env/compose.env"
 $C exec -T db createdb -U codexlab restore_check                      # сначала — в пустую базу, посмотреть
-$C exec -T db pg_restore -U codexlab --no-owner -d restore_check < codexlab.dump
-# Вернуть в боевую — только при аварии: --clean заменяет всё, что в базе сейчас
+$C exec -T db pg_restore -U codexlab --no-owner --exit-on-error -d restore_check < codexlab.dump
+```
+
+Вернуть в боевую — только при аварии: `--clean` заменяет всё, что в базе сейчас. Сначала остановить всех,
+кто пишет в базу — сайт на машине сайта и админку, — иначе заявка, пришедшая посреди восстановления,
+пропадёт или помешает ему. Восстановление — одной транзакцией: ошибка на середине откатывает всё, и база
+остаётся прежней, а не наполовину пустой.
+
+```bash
+# машина сайта (ssh deploy@<машина сайта>): сайт — стоп, Caddy пусть отвечает ошибкой
+docker compose -p codexlab -f /opt/codexlab/deploy/compose.web.yml --env-file /opt/codexlab/env/compose.env stop web
+# машина админки
 $C stop admin
-$C exec -T db pg_restore -U codexlab --no-owner --clean --if-exists -d codexlab < codexlab.dump
+$C exec -T db pg_restore -U codexlab --no-owner --clean --if-exists \
+    --single-transaction --exit-on-error -d codexlab < codexlab.dump
 $C start admin
+# машина сайта
+docker compose -p codexlab -f /opt/codexlab/deploy/compose.web.yml --env-file /opt/codexlab/env/compose.env start web
 rm codexlab.dump
 ```
 
@@ -159,11 +189,13 @@ s3://codexlab/codexlab/db/<файл> .`
 ## Команды на машине
 
 ```bash
-cd /opt/codexlab/deploy
-docker compose -p codexlab -f compose.admin.yml --env-file ../env/compose.env ps          # что запущено
-docker compose -p codexlab -f compose.admin.yml --env-file ../env/compose.env logs -f admin
-docker compose -p codexlab -f compose.admin.yml --env-file ../env/compose.env exec admin python -m app.site_versions
-tail /opt/codexlab/backup/backup.log                                                     # копии
+# deploy — ссылка на каталог версии: пути — полные, «../env» от неё ведёт не туда
+C="docker compose -p codexlab -f /opt/codexlab/deploy/compose.admin.yml --env-file /opt/codexlab/env/compose.env"
+$C ps                                                    # что запущено
+$C logs -f admin
+$C exec admin python -m app.site_versions
+tail /opt/codexlab/backup/backup.log                     # копии
+ls -l /opt/codexlab/deploy /opt/codexlab/releases        # какая версия работает, какие есть для отката
 ```
 
 На машине сайта — то же с `compose.web.yml` (службы `web` и `caddy`).

@@ -50,6 +50,16 @@ jobs:
       # Скрипты выкладки и workflow — до кнопки релиза, а не на машинах
       - name: Скрипты выкладки
         run: shellcheck deploy/uzcloud/*.sh
+      # Caddyfile — тем же образом Caddy, что на машине сайта (compose.web.yml):
+      # битый файл останавливается здесь, а не на машине
+      - name: Caddyfile
+        run: |
+          image=$(sed -nE 's#^ *image: *([^ ]*/caddy:[^ ]*).*#\1#p' deploy/uzcloud/compose.web.yml | head -n 1)
+          docker run --rm --network none \
+            -e SITE_HOSTS="new.codexlab.uz" -e ADMIN_UPSTREAM="10.0.0.6:8080" \
+            -e ROBOTS_HEADER='X-Robots-Tag "noindex, nofollow"' \
+            -v "$PWD/deploy/uzcloud/caddy:/etc/caddy:ro" "$image" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Workflow
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
       # Тот же образ, что уедет на машины (deploy/uzcloud): собирается и отвечает на /api/health
