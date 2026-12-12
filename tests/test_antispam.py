@@ -190,6 +190,8 @@ class RateLimiterUndoCase(unittest.TestCase):
 class FakeQueue:
     """Хранилище для Notifier: сколько заявок за час и какие ждут доставки."""
 
+    db = None                                       # Notifier берёт storage.db для /forget; здесь база не нужна
+
     def __init__(self, recent: int, pending: list[int]) -> None:
         self.recent, self.waiting, self.delivered = recent, list(pending), []
 
