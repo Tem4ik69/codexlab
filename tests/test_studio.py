@@ -330,7 +330,9 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
                                                  headers=page)).status, 200)
         self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998 90 765 43 21", "message": "Запись"},
                                                  headers=page)).status, 200)
-        self.assertEqual((await self.client.post("/api/sites/nope/lead", json={"name": "Аня", "phone": "+998901234567"})).status, 404)
+        nope = {"Origin": origin, "Referer": f"{origin}/sites/nope/"}
+        self.assertEqual((await self.client.post("/api/sites/nope/lead", json={"name": "Аня", "phone": "+998901234567"},
+                                                 headers=nope)).status, 404)
         leads = await self.store.pending_leads()
         self.assertEqual(leads, [])                                                       # проект из веб-панели: chat_id = 0
         rows = await self.store._run(lambda c: c.execute("SELECT name FROM leads").fetchall())
