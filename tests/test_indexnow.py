@@ -115,7 +115,7 @@ class IndexNowCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://codexlab.uz/partners", self.fake.calls[0]["urlList"])   # «Партнёры» уже не пустые
 
     async def test_wake_after_sleep_is_not_sent(self) -> None:
-        self.age(2 * 3600)                      # бесплатный Render проснулся: версия старая
+        self.age(2 * 3600)                      # перезапуск без новой версии: страница старая
         pinger = IndexNow(self.config(), endpoint=self.endpoint, start_delay=0.05)
         await self.run_for(pinger, 0.3)
         self.assertEqual(self.fake.calls, [])
@@ -184,9 +184,9 @@ class ConfigTest(unittest.TestCase):
 
     def test_indexnow_switch(self) -> None:
         self.assertFalse(self.env().indexnow)                              # своя машина без адреса — не отправляем
-        self.assertTrue(self.env(RENDER="true").indexnow)
+        self.assertFalse(self.env(RENDER="true").indexnow)                 # Render больше не узнаём
         self.assertTrue(self.env(PUBLIC_URL="https://codexlab.uz").indexnow)
-        self.assertFalse(self.env(RENDER="true", INDEXNOW="0").indexnow)
+        self.assertFalse(self.env(PUBLIC_URL="https://codexlab.uz", INDEXNOW="0").indexnow)
         self.assertTrue(self.env(INDEXNOW="1").indexnow)
 
     def test_bing_code(self) -> None:

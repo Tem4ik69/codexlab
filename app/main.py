@@ -116,8 +116,6 @@ async def serve(cfg: Config, db: Database) -> None:
         log.warning("в ADMIN_CHAT_IDS есть группа, а ADMIN_USER_IDS пуст: заявки в группу придут, но управлять ботом из неё никто не сможет")
     if cfg.role != "web" and not cfg.publish_enabled:
         log.warning("ADMIN_PASSWORD не задан: публикация из админки выключена")
-    if cfg.cloud_proxy:
-        log.info("адрес посетителя берём из X-Forwarded-For прокси облачной платформы (TRUST_PROXY=cloud)")
 
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -188,7 +186,7 @@ def main() -> None:
         sys.exit(f"Ошибка в настройках (.env): {exc}")
     if not cfg.database_url:
         sys.exit("Ошибка в настройках (.env): не задан DATABASE_URL — адрес базы PostgreSQL, например "
-                 "postgresql://codexlab:пароль@localhost:5432/codexlab. Как завести базу — README, шаг 2.")
+                 "postgresql://codexlab:пароль@localhost:5432/codexlab. На машинах адрес пишет релиз; на своём компьютере — README, «Проверки для разработчика».")
     try:
         asyncio.run(run(cfg))
     except KeyboardInterrupt:

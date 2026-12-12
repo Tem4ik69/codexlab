@@ -1,8 +1,0 @@
-# Caddy сам получает и продлевает HTTPS-сертификат.
-# Замените codexlab.uz на свой домен. Файл кладётся в /etc/caddy/Caddyfile
-codexlab.uz, www.codexlab.uz {
-    encode gzip
-    # Браузер год открывает сайт только по HTTPS: подменить первый заход по http:// не получится.
-    header Strict-Transport-Security "max-age=31536000"
-    reverse_proxy 127.0.0.1:8080
-}
