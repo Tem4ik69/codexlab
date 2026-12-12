@@ -3,11 +3,16 @@
 Адрес — TEST_DATABASE_URL, по умолчанию postgresql://codexlab:codexlab@localhost:5432/codexlab_test.
 Каждая проверка начинает с пустых таблиц, поэтому в имени базы обязательно слово «test»: так проверки
 не сотрут настоящую базу, даже если адрес перепутали.
+
+Проверки с базой (integration) помечаются @needs_database у класса; без метки — unit, им база не нужна.
+tests/run.py запускает unit, integration или всё; в режиме unit (CODEXLAB_TESTS=unit) проверка, которая
+всё-таки пошла в базу, сразу падает с подсказкой поставить метку.
 """
 from __future__ import annotations
 
 import os
 import unittest
+from typing import TypeVar
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
@@ -15,6 +20,15 @@ from psycopg.conninfo import conninfo_to_dict
 from app.db import Conn, Database
 
 DEFAULT_URL = "postgresql://codexlab:codexlab@localhost:5432/codexlab_test"
+
+C = TypeVar("C", bound=type)
+
+
+def needs_database(case: C) -> C:
+    """Метка класса проверок: нужна тестовая база (integration). tests/run.py отбирает по ней."""
+    setattr(case, "needs_database", True)
+    return case
+
 
 #: Одна команда — тестовая база в Docker, та же версия, что на машине админки (README, «Проверки для разработчика»)
 DOCKER_HINT = ("docker run -d --name codexlab-test-db -p 5432:5432 -e POSTGRES_USER=codexlab "
@@ -43,6 +57,9 @@ def _empty_tables(conn: Conn) -> None:
 def _require_reachable(url: str) -> None:
     """База отвечает — дальше; нет — сразу понятная ошибка (и у следующих проверок — та же, без ожидания)."""
     global _reachable
+    if os.environ.get("CODEXLAB_TESTS") == "unit":
+        raise RuntimeError("Проверка ходит в базу, а запущены только unit: пометьте её класс @needs_database "
+                           "(from pgdb import needs_database) — тогда она пойдёт в integration.")
     if _reachable is None:
         try:
             psycopg.connect(url, connect_timeout=3).close()

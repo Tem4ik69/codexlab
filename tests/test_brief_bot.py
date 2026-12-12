@@ -13,7 +13,7 @@ from app.brief_bot import DEFAULT_PRICING, TYPES, brief_doc, estimate, money, nu
 from app.news import NewsStore
 from app.rates import Rate
 from app.storage import Storage
-from pgdb import database_for
+from pgdb import database_for, needs_database
 from test_news import TelegramCase, command, press, text_message
 from test_server import make_config
 
@@ -130,6 +130,7 @@ class PricingCase(unittest.TestCase):
         self.assertNotIn("Дизайн и материалы", ai)                                   # ассистенту, как боту, логотип не нужен
 
 
+@needs_database
 class BriefBotCase(TelegramCase):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()

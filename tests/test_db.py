@@ -18,7 +18,7 @@ from app.import_sqlite import ImportRefused, import_folder
 from app.news import NewsStore
 from app.storage import Storage
 from app.studio.store import StudioStore
-from pgdb import database_for, test_url
+from pgdb import database_for, needs_database, test_url
 
 BRIEF = {"business": "Пекарня", "audience": "соседи"}
 SINCE = "2000-01-01T00:00:00+00:00"
@@ -32,6 +32,14 @@ def slow_clock() -> str:
 
 
 class GuardTest(unittest.TestCase):
+    def test_unit_run_refuses_database(self) -> None:
+        """Режим unit (tests/run.py unit): проверка без метки @needs_database, пошедшая в базу, падает с подсказкой."""
+        import pgdb
+
+        with mock.patch.dict(os.environ, {"CODEXLAB_TESTS": "unit"}):
+            with self.assertRaisesRegex(RuntimeError, "needs_database"):
+                pgdb._require_reachable(test_url())
+
     def test_refuses_database_without_test_in_name(self) -> None:
         with mock.patch.dict(os.environ, {"TEST_DATABASE_URL": "postgresql://u:p@localhost/codexlab"}):
             with self.assertRaises(RuntimeError):
@@ -40,6 +48,7 @@ class GuardTest(unittest.TestCase):
             self.assertTrue(test_url().endswith("/codexlab_test"))
 
 
+@needs_database
 class NoDatabaseCase(unittest.IsolatedAsyncioTestCase):
     async def test_fails_fast_with_hint_when_database_is_down(self) -> None:
         """Базы нет — сразу понятная ошибка с командой docker run, а не 30 секунд ожидания у каждой проверки."""
@@ -95,6 +104,7 @@ class MigrationFilesTest(unittest.TestCase):
                 load_migrations(Path(folder))
 
 
+@needs_database
 class SchemaCase(unittest.IsolatedAsyncioTestCase):
     async def test_migrations_run_once(self) -> None:
         db = await database_for(self)
@@ -158,6 +168,7 @@ class SchemaCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["collation_name"] for row in rows}, {"C"}, rows)   # «раньше / позже» — как в SQLite
 
 
+@needs_database
 class ConcurrencyCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         db = await database_for(self)
@@ -206,6 +217,7 @@ class ConcurrencyCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.studio.get(project.id)).chat_id, group)
 
 
+@needs_database
 class ImportCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

@@ -16,7 +16,7 @@ from app.site_content import KEEP_PUBLICATIONS, SiteContent, SiteStore, code_of,
 from app.site_versions import reset, restore
 from app.storage import Storage
 from app.web import create_app
-from pgdb import database_for
+from pgdb import database_for, needs_database
 
 PASSWORD = "очень-длинный-пароль-123"
 GIT = {"v": 2, "brand": {"name": "Codex Lab", "phone": "+998 71 000 00 00"},
@@ -97,6 +97,7 @@ class BlocksTest(unittest.TestCase):
         self.assertIsNone(data_block('<script type="application/json" id="site-data">{oops</script>'))
 
 
+@needs_database
 class LiveCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -220,6 +221,7 @@ class LiveCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.site.page()).data["texts"]["heroTitle"], "Из git")
 
 
+@needs_database
 class ServerCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

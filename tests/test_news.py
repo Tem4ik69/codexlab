@@ -16,7 +16,7 @@ from aiohttp.test_utils import TestServer
 from app.bot import build_dispatcher
 from app.news import Broadcaster, NewsStore
 from app.storage import Storage
-from pgdb import database_for
+from pgdb import database_for, needs_database
 from test_server import make_config
 
 
@@ -90,6 +90,7 @@ class TelegramCase(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
 
+@needs_database
 class NewsCase(TelegramCase):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()

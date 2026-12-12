@@ -14,7 +14,7 @@ from app import seo
 from app.config import Config, ConfigError
 from app.storage import Storage
 from app.web import create_app
-from pgdb import database_for
+from pgdb import database_for, needs_database
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
@@ -195,6 +195,7 @@ class FilesTest(unittest.TestCase):
         ET.fromstring(xml)                                           # правильный XML
 
 
+@needs_database
 class ServerSeoTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

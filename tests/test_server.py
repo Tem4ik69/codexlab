@@ -27,7 +27,7 @@ from app.config import Config, ConfigError
 from app.storage import Storage
 from app.web import RateLimiter, client_ip, create_app, today
 from app.site_content import SiteStore
-from pgdb import database_for
+from pgdb import database_for, needs_database
 
 PASSWORD = "очень-длинный-пароль-123"
 PAGE = '<!doctype html><html><body><script type="application/json" id="site-data">{}</script><script id="site-js"></script></body></html>'
@@ -79,6 +79,7 @@ class FakeTelegram:
             await self.server.close()
 
 
+@needs_database
 class ServerCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -398,6 +399,7 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ориентир: 3–9 млн сум, 1–2 нед.", header)
 
 
+@needs_database
 class AdminAccessCase(unittest.IsolatedAsyncioTestCase):
     """Права в боте проверяются у человека, а уведомления об админских действиях доходят до чатов."""
 
