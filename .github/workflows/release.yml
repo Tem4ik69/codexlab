@@ -28,11 +28,18 @@
 # сети (порты 22, 80 и 443), машина админки — через неё (ProxyJump) по
 # частному адресу.
 #
-# Секреты и переменные (Settings → Secrets and variables → Actions) — в
-# deploy/uzcloud/README.md, «Первый запуск». Секреты можно держать в
-# Environments → production: тогда джоба получает их только после
-# подтверждения и только из разрешённой ветки (правила окружения). Переменная
-# PROD_HOST — уровня репозитория: условие джобы (if) проверяется до окружения.
+# Секреты и переменные — в deploy/uzcloud/README.md, «Первый запуск».
+# Секреты — ТОЛЬКО в Settings → Environments → production (Environment
+# secrets): джоба релиза получает их после подтверждения и только из
+# разрешённой ветки. Секрет уровня репозитория видит любая джоба без
+# окружения — поэтому джоба «секреты» останавливает релиз, если ключ
+# выкладки виден без окружения. Переменные — в Settings → Secrets and
+# variables → Actions → Variables; PROD_HOST — обязательно там: условие
+# джоб (if) проверяется до окружения.
+# Окружение production с правилами (подтверждение, ветки) создать ДО слияния
+# этого файла: первый запуск без него создаст окружение сам — без правил.
+# Правило веток окружения совпадает с RELEASE_BRANCH: до переезда в нём
+# и uzcloud, иначе GitHub не пустит джобу в окружение.
 # Репозиторий публичный, журналы Actions видят все: пароли, ключи и значения
 # настроек в журнал не выводятся.
 name: release
@@ -61,7 +68,27 @@ permissions:
   contents: read
 
 jobs:
+  secrets:
+    # Без окружения: секрет виден здесь — значит, он ещё на уровне
+    # репозитория, и подтверждение окружения его не защищает
+    if: vars.PROD_HOST != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Секреты — только в окружении production
+        env:
+          REPO_LEVEL: ${{ secrets.DEPLOY_SSH_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$REPO_LEVEL" = true ]; then
+            echo "::error::Секреты ещё на уровне репозитория — перенесите их в Settings → Environments → production и удалите из Repository secrets (deploy/uzcloud/README.md)."
+            exit 1
+          fi
+          echo "Ключа выкладки на уровне репозитория нет"
+
   release:
+    needs: secrets
     if: vars.PROD_HOST != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -90,6 +117,7 @@ jobs:
           # Кто нажал: при перезапуске github.actor — первый запускавший
           ACTOR: ${{ github.triggering_actor }}
           ALLOWED: ${{ vars.RELEASE_ACTORS }}
+          # Правило веток окружения production — то же, что RELEASE_BRANCH
           BRANCH: ${{ vars.RELEASE_BRANCH || 'main' }}
         run: |
           set -euo pipefail
@@ -132,7 +160,10 @@ jobs:
           fi
 
           # Прошлый релиз — последняя удачная запись в окружении production.
-          # Запись этого запуска ещё в работе (in_progress) — не попадёт
+          # Запись этого запуска ещё в работе (in_progress) — не попадёт.
+          # Запись — итог всей джобы, а не «что на машинах»: упала проверка
+          # снаружи после выкладки — на машинах новая версия, а запись failure.
+          # Записи — на каждый запуск, и отклонённые тоже: смотрим 100
           prev=""
           while read -r id commit; do
             state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')
@@ -140,7 +171,7 @@ jobs:
               prev=$commit
               break
             fi
-          done < <(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=30" --jq '.[] | "\(.id) \(.sha)"')
+          done < <(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=100" --jq '.[] | "\(.id) \(.sha)"')
 
           {
             echo "## Релиз ${sha:0:12} на https://$SITE_DOMAIN"
@@ -214,6 +245,15 @@ jobs:
           # машину сайта) и подсказка, что сохранить
           if [ -n "$KNOWN_HOSTS" ]; then
             printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+            # Ключ машины сменился (новая машина, переустановка) — понятная
+            # подсказка; другие сбои входа покажут следующие шаги
+            for host in web admin; do
+              if out=$(ssh -o BatchMode=yes "$host" true 2>&1); then continue; fi
+              if [[ "$out" == *"Host key verification failed"* ]]; then
+                echo "::error::Ключи машин сменились ($host): удалите переменную PROD_KNOWN_HOSTS и запустите релиз с галочкой «подготовить машины» — новое значение будет в сводке."
+                exit 1
+              fi
+            done
           elif [ "$BOOTSTRAP" != true ]; then
             echo "::error::Нет переменной PROD_KNOWN_HOSTS — ключи машин не закреплены, релиз не входит на машины. Новые машины или новый адрес — запуск с галочкой «подготовить машины», значение для переменной будет в сводке (deploy/uzcloud/README.md)."
             exit 1
