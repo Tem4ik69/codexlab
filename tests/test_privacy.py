@@ -65,7 +65,10 @@ class PhoneAndArgsCase(unittest.TestCase):
         self.assertIn("заявок с сайтов клиентов: 2", text)
         self.assertIn("/sites/bodom/", text)                              # опубликованный сайт — убрать руками
         self.assertIn("90 дней", text)                                    # и про резервные копии
-        self.assertIn("повторите команду", forgotten_text("номеру чата", Forgotten(building=["cafe"])))
+        only_building = forgotten_text("номеру чата", Forgotten(building=["cafe"]))
+        self.assertIn("повторите команду", only_building)
+        self.assertNotIn("— .", only_building)                            # без пустого списка удалённого
+        self.assertIn("копятся", forgotten_text("номеру чата", Forgotten(projects=1)))   # форма сайта продолжит принимать
 
 
 class LeadRetentionConfigCase(unittest.TestCase):
@@ -137,6 +140,18 @@ class PrivacyCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["chat_id"], 7)                               # по телефону чат клиента не трогаем
         self.assertEqual(json.loads((await self.project_row(stranger.id))["brief_json"])["contacts"]["phone"], "+998 93 555 55 55")
 
+        now = utc_now()                                                   # разговор с ботом, где назван телефон
+        await self.db.run(lambda conn: conn.execute(
+            "INSERT INTO bot_states (key, chat_id, state, data, updated_at) VALUES "
+            "('b:1:1', 1, 'Brief:phone', '{\"phone\": \"+998 (90) 123-45-67\"}', %s), "
+            "('b:2:2', 2, 'Brief:phone', '{\"phone\": \"+998 91 000 00 00\"}', %s), "
+            "('b:3:3', 3, 'Brief:type', '{}', %s)", (now, now, now)))
+        running = await self.studio.create_project(BRIEF, "running", chat_id=9)    # в очереди у сборщика
+        result = await self.privacy.forget_phone("90 123 45 67")
+        self.assertEqual((result.bot_rows, result.projects, result.building), (1, 1, ["running"]))
+        self.assertEqual(await self.count("SELECT COUNT(*) AS n FROM bot_states"), 2)
+        self.assertEqual(json.loads((await self.project_row(running.id))["brief_json"])["contacts"]["phone"], "")
+
         again = await self.privacy.forget_phone("+998 90 123 45 67")      # повтор — уже нечего удалять
         self.assertFalse(again.anything)
         with self.assertRaises(ValueError):
@@ -182,6 +197,14 @@ class PrivacyCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.project_row(building.id))["chat_id"], 0)
         self.assertFalse((await self.privacy.forget_chat(555)).anything)
 
+    async def test_project_waiting_for_revision_keeps_chat(self) -> None:
+        project = await self.studio.create_project(BRIEF, "bodom", chat_id=555)   # готов, но клиент прислал правки
+        await self.db.run(lambda conn: conn.execute(
+            "UPDATE projects SET status = 'done', pending = 'Поменяйте цвет' WHERE id = %s", (project.id,)))
+        result = await self.privacy.forget_chat(555)
+        self.assertEqual(result.building, ["bodom"])                      # сборщик возьмёт правки — chat_id = 0 нельзя
+        self.assertEqual((await self.project_row(project.id))["chat_id"], 555)
+
     async def test_lead_retention(self) -> None:
         project = await self.studio.create_project(BRIEF, "bodom")
         await self.studio.add_lead(project.id, "Старый", "901111111", "")
@@ -224,7 +247,7 @@ class PrivacyCase(unittest.IsolatedAsyncioTestCase):
         await dispatcher.feed_update(bot, update(3, 111, "/forget тел +998 90 123-45-67"))
         reply = telegram.calls[-1][1]["text"]
         self.assertIn("заявок с сайтов клиентов: 1", reply)
-        self.assertIn("проектов студии без контактов: 1", reply)
+        self.assertIn("проектов студии обезличено: 1", reply)
         await dispatcher.feed_update(bot, update(4, 111, "/forget чат 555"))
         self.assertIn("подписок на новости: 1", telegram.calls[-1][1]["text"])
         self.assertFalse(await self.news.is_subscribed(555))

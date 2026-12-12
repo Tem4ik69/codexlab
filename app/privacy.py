@@ -6,13 +6,17 @@
 - leads — заявки посетителей сайтов, которые собрала студия (имя, телефон, сообщение): удаляются целиком;
 - projects — бриф и спецификация сайта клиента студии: из них стираются контакты («contacts»), у проекта
   стирается номер чата клиента (chat_id = 0, как у проекта из веб-панели), сам проект и сайт остаются.
-  Пока проект в очереди или собирается, номер чата не трогаем: у chat_id = 0 уроки агентов одобряются сами
-  (app/studio/pipeline.py, trusted_chats), а бриф клиента одобрения ждёт — такие проекты попадают в building;
+  Пока проект в работе у сборщика (в очереди, собирается или ждёт правки), номер чата не трогаем: у chat_id = 0
+  уроки агентов одобряются сами (app/studio/pipeline.py, trusted_chats), а уроки клиентского проекта ждут
+  администратора. Такие проекты попадают в building: сборщик держит бриф в памяти и вернёт контакты — повторить позже;
 - subscribers, news_deliveries — подписчик новостей и отметки, кому ушли выпуски: удаляются;
 - bot_states, chat_prefs — незаконченный разговор с ботом (там бывают имя и телефон) и выбор языка: удаляются.
 
 Человека находим по телефону (заявки, заявки с сайтов клиентов, контакты в брифах) или по номеру чата
-в Telegram (подписчики, проекты, разговор с ботом). Всё — одной транзакцией: либо удалено всё, либо ничего.
+в Telegram (подписчики, проекты, разговор с ботом; по телефону — и разговор, где его назвали). Всё — одной транзакцией: либо удалено всё, либо ничего.
+
+Пока не трогаем: текст правок клиента в projects.pending, messages и tasks (совет агентов цитирует его),
+опубликованные версии сайта (studio_sites) и поиск по нику в Telegram.
 """
 from __future__ import annotations
 
@@ -73,24 +77,23 @@ def _strip_contacts(raw: str) -> tuple[str, bool]:
     return json.dumps(data, ensure_ascii=False), True
 
 
-def _contact_phone(raw: str) -> str:
-    try:
-        data: Any = json.loads(raw)
-    except ValueError:
-        return ""
-    contacts = data.get("contacts") if isinstance(data, dict) else None
-    return phone_key(str(contacts.get("phone") or "")) if isinstance(contacts, dict) else ""
-
-
 BUILDING = ("queued", "running")
+_PROJECT_COLUMNS = "id, slug, chat_id, status, pending, version, brief_json, spec_json"
+
+
+def _building(row: dict[str, Any]) -> bool:
+    """Проект в работе у сборщика: в очереди, собирается или готов, но ждут правки (их берёт next_job).
+    Сборщик держит бриф в памяти и после сборки снова запишет контакты в спецификацию и сайт."""
+    return row["status"] in BUILDING or (row["status"] == "done" and bool(row["pending"]))
 
 
 def _anonymize_projects(conn: Conn, rows: list[dict[str, Any]], result: Forgotten, *, drop_chat: bool) -> None:
     for row in rows:
         brief, brief_changed = _strip_contacts(row["brief_json"])
         spec, spec_changed = _strip_contacts(row["spec_json"])
-        clear_chat = drop_chat and bool(row["chat_id"]) and row["status"] not in BUILDING
-        if drop_chat and row["chat_id"] and not clear_chat:
+        building = _building(row)
+        clear_chat = drop_chat and bool(row["chat_id"]) and not building
+        if building and (brief_changed or spec_changed or (drop_chat and row["chat_id"])):
             result.building.append(row["slug"])
         if not (brief_changed or spec_changed or clear_chat):
             continue
@@ -114,12 +117,16 @@ class PrivacyStore(PgStore):
                 f"DELETE FROM orders WHERE {_SQL_PHONE_KEY.format(col='phone')} = %s", (key,)).rowcount
             result.leads = conn.execute(
                 f"DELETE FROM leads WHERE {_SQL_PHONE_KEY.format(col='phone')} = %s", (key,)).rowcount
-            # Бриф — JSON текстом: телефон ищем по ключу уже в Python (проектов немного, и только с контактами)
-            rows = conn.execute("SELECT id, slug, chat_id, status, version, brief_json, spec_json FROM projects "
-                                "WHERE brief_json LIKE '%%\"phone\"%%' OR spec_json LIKE '%%\"phone\"%%' "
-                                "ORDER BY id FOR UPDATE").fetchall()
-            matched = [row for row in rows if key in (_contact_phone(row["brief_json"]), _contact_phone(row["spec_json"]))]
-            _anonymize_projects(conn, matched, result, drop_chat=False)
+            # Незаконченный разговор с ботом (конструктор ТЗ), где человек уже назвал этот телефон
+            state_phone = _SQL_PHONE_KEY.format(col="coalesce(data->>'phone', '')")
+            result.bot_rows = conn.execute(f"DELETE FROM bot_states WHERE {state_phone} = %s", (key,)).rowcount
+            # Ключ «phone» есть почти в каждом брифе (часто пустой): отбираем по нему в SQL, блокируем только найденные.
+            # FOR NO KEY UPDATE — ключ не меняется, поэтому вставка leads с машины сайта не ждёт.
+            brief_phone = _SQL_PHONE_KEY.format(col="coalesce(brief_json::jsonb #>> '{contacts,phone}', '')")
+            spec_phone = _SQL_PHONE_KEY.format(col="coalesce(spec_json::jsonb #>> '{contacts,phone}', '')")
+            rows = conn.execute(f"SELECT {_PROJECT_COLUMNS} FROM projects WHERE {brief_phone} = %s OR {spec_phone} = %s "
+                                "ORDER BY id FOR NO KEY UPDATE", (key, key)).fetchall()
+            _anonymize_projects(conn, rows, result, drop_chat=False)
             return result
         return await self._run(work)
 
@@ -131,8 +138,8 @@ class PrivacyStore(PgStore):
             conn.execute("DELETE FROM news_deliveries WHERE chat_id = %s", (chat_id,))
             result.bot_rows = (conn.execute("DELETE FROM bot_states WHERE chat_id = %s", (chat_id,)).rowcount
                                + conn.execute("DELETE FROM chat_prefs WHERE chat_id = %s", (chat_id,)).rowcount)
-            rows = conn.execute("SELECT id, slug, chat_id, status, version, brief_json, spec_json FROM projects "
-                                "WHERE chat_id = %s ORDER BY id FOR UPDATE", (chat_id,)).fetchall()
+            rows = conn.execute(f"SELECT {_PROJECT_COLUMNS} FROM projects WHERE chat_id = %s ORDER BY id FOR NO KEY UPDATE",
+                                (chat_id,)).fetchall()
             _anonymize_projects(conn, rows, result, drop_chat=True)
             return result
         return await self._run(work)

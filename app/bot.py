@@ -66,15 +66,19 @@ def forgotten_text(what: str, result: Forgotten) -> str:
         return f"По {what} ничего не нашлось."
     parts = [f"{label}: {count}" for label, count in (
         ("заявок", result.orders), ("заявок с сайтов клиентов", result.leads),
-        ("проектов студии без контактов", result.projects), ("подписок на новости", result.subscribers),
+        ("проектов студии обезличено", result.projects), ("подписок на новости", result.subscribers),
         ("записей разговора с ботом", result.bot_rows)) if count]
-    text = f"По {what} удалено или обезличено — " + ", ".join(parts) + "."
+    text = f"По {what} удалено или обезличено — " + ", ".join(parts) + "." if parts else f"По {what} пока ничего не удалено."
     if result.slugs:
-        text += ("\n\nВ уже опубликованных сайтах контакты ещё видны: " + ", ".join(f"/sites/{slug}/" for slug in result.slugs)
-                 + ". Пересоберите или снимите их.")
+        text += ("\n\nВ опубликованных сайтах контакты ещё видны: " + ", ".join(f"/sites/{slug}/" for slug in result.slugs)
+                 + ". Снять сайт или его старые версии (/sites/<адрес>/v1, v2…) командой бота нельзя — "
+                 "их нужно удалить из базы вручную (таблица studio_sites).")
     if result.building:
-        text += ("\n\nЕщё собираются: " + ", ".join(result.building) + ". Номер чата у них пока остался — "
-                 "повторите команду, когда сборка закончится.")
+        text += ("\n\nЕщё в работе у студии: " + ", ".join(result.building) + ". После сборки контакты и номер чата "
+                 "вернутся из памяти сборщика — повторите команду, когда сборка закончится.")
+    if what == "номеру чата" and result.projects:
+        text += ("\n\nФорма на сайтах этих проектов продолжит принимать заявки, но доставлять их больше некому: "
+                 "они копятся в базе (срок хранения — LEAD_RETENTION_DAYS).")
     return text + f"\nИз резервных копий базы данные исчезнут сами через {BACKUP_DAYS} дней."
 
 
@@ -213,18 +217,18 @@ class Notifier:
         """Удаляет заявки старше срока хранения (ORDER_RETENTION_DAYS) и заявки с сайтов клиентов старше
         LEAD_RETENTION_DAYS. Срок 0 — эти не удаляются. Возвращает число удалённых заявок обоих видов."""
         removed = 0
-        days = self._cfg.order_retention_days
-        if days > 0:
-            orders = await self._storage.purge_older(_cutoff(days))
-            if orders:
-                log.info("удалено заявок старше %s дн.: %s", days, orders)
-            removed += orders
-        lead_days = self._cfg.lead_retention_days
-        if lead_days > 0:
-            leads = await self._privacy.purge_leads_older(_cutoff(lead_days))
-            if leads:
-                log.info("удалено заявок с сайтов клиентов старше %s дн.: %s", lead_days, leads)
-            removed += leads
+        for what, days, purge in (("заявок", self._cfg.order_retention_days, self._storage.purge_older),
+                                  ("заявок с сайтов клиентов", self._cfg.lead_retention_days, self._privacy.purge_leads_older)):
+            if days <= 0:
+                continue
+            try:                              # сбой одного вида не отменяет удаление другого
+                count = await purge(_cutoff(days))
+            except Exception:
+                log.exception("сбой при удалении %s старше %s дн.", what, days)
+                continue
+            if count:
+                log.info("удалено %s старше %s дн.: %s", what, days, count)
+            removed += count
         return removed
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -366,7 +370,9 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
             await message.answer(forgotten_text("телефону", await privacy.forget_phone(phone.group(1))))
             return
         if chat := FORGET_CHAT.fullmatch(arg):
-            await message.answer(forgotten_text("номеру чата", await privacy.forget_chat(int(chat.group(1)))))
+            result = await privacy.forget_chat(int(chat.group(1)))
+            prefs.forget(int(chat.group(1)))   # и выбор языка в памяти: иначе следующий save() вернул бы его в базу
+            await message.answer(forgotten_text("номеру чата", result))
             return
         await message.answer("Напишите номер заявки: /forget 12\n\n" + FORGET_HELP)
 
