@@ -13,6 +13,7 @@ from app.brief_bot import DEFAULT_PRICING, TYPES, brief_doc, estimate, money, nu
 from app.news import NewsStore
 from app.rates import Rate
 from app.storage import Storage
+from app.studio.store import StudioStore
 from pgdb import database_for, needs_database
 from test_news import TelegramCase, command, press, text_message
 from test_server import make_config
@@ -248,6 +249,26 @@ class BriefBotCase(TelegramCase):
         order = (await self.storage.last(1))[0]
         self.assertEqual((order.telegram, order.phone, order.project), ("navbat_owner", "", "Telegram-бот · из Telegram-бота"))
         self.assertIn("Сжатый срок", order.text)                                         # ТЗ для студии — по-русски
+
+    async def test_without_studio_no_agents_anywhere(self) -> None:
+        """Студия выключена (STUDIO_ENABLED=0): ни кнопок, ни строк, ни команд про сайты от агентов."""
+        await self.feed(command(0, 111, "/start"))                                       # администратор
+        help_text = self.last(111)["text"]
+        self.assertIn("/brief", help_text)
+        for word in ("/studio", "/lessons", "/site"):
+            self.assertNotIn(word, help_text)
+        await self.feed(command(0, 760, "/start"))                                       # клиент
+        welcome = self.last(760)
+        self.assertNotIn("агент", welcome["text"].lower())
+        self.assertNotIn("site:mine", welcome["reply_markup"])
+        self.assertNotIn("site:new", welcome["reply_markup"])
+
+    async def test_with_studio_admin_sees_its_commands(self) -> None:
+        self.dispatcher = build_dispatcher(self.cfg, self.storage, news=self.news, rates=FixedRates(), wake_orders=self.wake,
+                                           studio_store=StudioStore(await database_for(self)))
+        await self.feed(command(0, 111, "/start"))
+        for word in ("/studio", "/lessons", "/site"):
+            self.assertIn(word, self.last(111)["text"])
 
     async def restart(self) -> None:
         """Как релиз: новый процесс — новый диспетчер, память пустая, база та же."""

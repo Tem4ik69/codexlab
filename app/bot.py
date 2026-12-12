@@ -184,12 +184,15 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
     async def start(message: Message, state: FSMContext) -> None:
         await state.clear()
         if is_admin(message):
+            # Команды студии — только если она включена (STUDIO_ENABLED): иначе они ничего не делают
+            studio_help = ("/studio — проекты студии сайтов\n/lessons — чему научились агенты\n/site — создать сайт (без лимита)\n"
+                           if has_studio else "")
             await message.answer(
                 "Здравствуйте! Заявки с сайта приходят в этот чат.\n\n"
                 "/last — последние пять заявок\n/stats — воронка сайта за 7 и 30 дней\n/forget 12 — удалить заявку № 12 вместе с контактами клиента\n"
                 "/post Заголовок + текст — разослать новость подписчикам\n/subscribers — сколько подписчиков\n"
-                "/studio — проекты студии сайтов\n/lessons — чему научились агенты\n/site — создать сайт (без лимита)\n"
-                "/prices — тарифы, /brief — конструктор ТЗ: так их видят клиенты"
+                + studio_help
+                + "/prices — тарифы, /brief — конструктор ТЗ: так их видят клиенты"
             )
         elif message.chat.id in cfg.admin_chat_ids:   # служебная группа: заявки сюда приходят, команды — только администраторам
             await message.answer("Заявки с сайта приходят в этот чат. Команды доступны только администраторам.")
