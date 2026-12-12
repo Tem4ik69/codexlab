@@ -32,7 +32,7 @@ from app.user_bot import parse_contacts
 from app.web import StudioContext, create_app
 from pgdb import database_for, needs_database
 from test_news import TelegramCase, command, press, text_message
-from test_server import PASSWORD, make_config
+from test_server import PASSWORD, make_config, no_delay
 
 BRIEF = {"business": "Bodom Coffee", "niche": "кофейня", "description": "Спешелти-кофе и десерты в центре Ташкента",
          "style": "editorial", "colors": "", "lang": "ru", "contacts": {"phone": "+998 90 123 45 67", "telegram": "bodom_coffee"}}
@@ -285,6 +285,7 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.cfg = make_config(self.root)
+        no_delay(self)                                          # 401 без пароля — без задержки
         storage = Storage(await database_for(self))
         await storage.init()
         self.store = StudioStore(await database_for(self))
