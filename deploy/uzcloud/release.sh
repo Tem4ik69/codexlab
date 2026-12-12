@@ -227,6 +227,17 @@ if [ "$ROLE" = admin ]; then
     fi
 fi
 
+# ── Сертификат базы (машина админки) ───────────────────────────────
+# Машина сайта ходит в базу только шифрованным соединением
+# (sslmode=require). Сертификат свой, на 10 лет; создаётся один раз
+if [ "$ROLE" = admin ] && [ ! -s "$APP_HOME/pg-ssl/server.key" ]; then
+    mkdir -p "$APP_HOME/pg-ssl"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=codexlab-db" \
+        -keyout "$APP_HOME/pg-ssl/server.key.new" -out "$APP_HOME/pg-ssl/server.crt" 2> /dev/null
+    mv "$APP_HOME/pg-ssl/server.key.new" "$APP_HOME/pg-ssl/server.key"
+    echo "── Сертификат базы создан ($APP_HOME/pg-ssl)"
+fi
+
 # ── Caddyfile (машина сайта) ───────────────────────────────────────
 # Новый — сначала проверка тем же образом Caddy, с теми же адресами;
 # не проходит — релиз останавливается, на машине ничего не тронуто

@@ -30,11 +30,31 @@ services:
       POSTGRES_DB: codexlab
       POSTGRES_USER: codexlab
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?пароль базы}
+    # Шифрование соединений (машина сайта ходит сюда по частной сети с
+    # sslmode=require): сертификат и ключ создаёт release.sh admin в
+    # /opt/codexlab/pg-ssl. PostgreSQL берёт ключ, только если он принадлежит
+    # ему и закрыт от других, — поэтому перед запуском копия с правами
+    # postgres; дальше — обычный запуск образа
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        install -d -o postgres -g postgres -m 700 /var/lib/postgresql/ssl &&
+        install -o postgres -g postgres -m 600 /ssl/server.key /var/lib/postgresql/ssl/server.key &&
+        install -o postgres -g postgres -m 644 /ssl/server.crt /var/lib/postgresql/ssl/server.crt &&
+        exec docker-entrypoint.sh "$$@"
+      - docker-entrypoint.sh
     # Машина 2 vCPU / 2 ГБ делит память с сайтом: базе — четверть на буферы,
     # остальное — кэш ОС. Слушает 127.0.0.1 (сайт на этой машине) и частный
     # адрес (машина сайта). Запросы дольше секунды — в журнал
     command:
       - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/var/lib/postgresql/ssl/server.crt
+      - -c
+      - ssl_key_file=/var/lib/postgresql/ssl/server.key
       - -c
       - listen_addresses=127.0.0.1,${ADMIN_IP:?частный адрес машины админки}
       - -c
@@ -58,6 +78,7 @@ services:
     volumes:
       # Образ 18 держит данные в /var/lib/postgresql/18/docker
       - ${CODEXLAB_HOME:-/opt/codexlab}/pg:/var/lib/postgresql
+      - ${CODEXLAB_HOME:-/opt/codexlab}/pg-ssl:/ssl:ro
     shm_size: 128mb
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "codexlab", "-d", "codexlab"]

@@ -91,6 +91,16 @@ class ReleaseFilesCase(unittest.TestCase):
         self.assertNotIn("./caddy:/etc/caddy", compose)         # не каталог версии: туда кладётся непроверенный
         self.assertIn("healthcheck:", compose.split("  web:")[0])  # Caddy — в проверке здоровья релиза
 
+    def test_site_goes_to_database_as_its_role_over_tls(self):
+        """Машина сайта — роль codexlab_web, только шифрованным соединением; база шифрование включает."""
+        web = (UZCLOUD / "compose.web.yml").read_text(encoding="utf-8")
+        admin = (UZCLOUD / "compose.admin.yml").read_text(encoding="utf-8")
+        self.assertIn("postgresql://codexlab_web:", web)
+        self.assertIn("sslmode=require", web)
+        self.assertNotIn("POSTGRES_PASSWORD", web)                 # пароля владельца базы на машине сайта нет
+        self.assertIn("- ssl=on", admin)
+        self.assertIn("web-db.env", (WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
+
     def test_caddyfile_validated_in_ci(self):
         self.assertIn("caddy validate", (WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))
         self.assertIn("caddy validate", (UZCLOUD / "release.sh").read_text(encoding="utf-8"))
