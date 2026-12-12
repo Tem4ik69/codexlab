@@ -731,6 +731,27 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(factory.breaker.blocked())                             # проба прошла — снова работаем
         self.assertEqual(len(calls), 4)
 
+    async def test_cancelled_probe_frees_breaker(self) -> None:
+        factory, calls, alerts, clock = self.breaker_factory(timeout_error(), timeout_error(), timeout_error(), OK_TEXT)
+        llm = factory()
+        for _ in range(3):
+            await self.ask(llm)
+        clock[0] += 600
+        create = llm._client.beta.messages.create
+
+        async def hang(**kw: Any) -> Any:
+            await asyncio.sleep(3600)
+        llm._client.beta.messages.create = hang
+        probe = asyncio.create_task(self.ask(llm))
+        await asyncio.sleep(0)
+        self.assertTrue(factory.breaker.blocked())                              # проба в пути
+        probe.cancel()                                                          # проход отменили снаружи
+        with self.assertRaises(asyncio.CancelledError):
+            await probe
+        self.assertFalse(factory.breaker.blocked())                             # проба освобождена, студия не встала
+        llm._client.beta.messages.create = create
+        self.assertEqual(await self.ask(factory()), {"message": "Привет", "score": 9})
+
     async def test_breaker_counts_only_link_and_server_failures(self) -> None:
         for outcome, trips in ((http_error(400), False), (TypeError("наш сбой"), False), (http_error(401), True),
                                (http_error(500), True), (connection_error("ReadError"), True)):
@@ -842,6 +863,36 @@ class SpendingSaveCase(unittest.IsolatedAsyncioTestCase):
         await studio.save_cost(run, force=True)
         await studio.save_cost(run, force=True)                                 # повторно — ничего нового
         self.assertEqual(saved, [(5, 10), (5, 10), (5, 3)])
+
+    async def test_parallel_agents_saved_exactly_once(self) -> None:
+        from app.studio.pipeline import Run
+        saved: list[int] = []
+        fail = [True]
+
+        class Store:
+            async def add_cost(self, project_id: int, calls: int, cost: float) -> None:
+                await asyncio.sleep(0)                                          # запись в базу — точка переключения
+                if fail[0]:
+                    fail[0] = False
+                    raise RuntimeError("база моргнула")
+                saved.append(calls)
+        llm = OfflineLLM()
+        run = Run(project=type("P", (), {"id": 5})(), llm=llm, spec={})          # type: ignore[arg-type]
+        studio = Studio(Store(), lambda: llm)                                   # type: ignore[arg-type]
+
+        async def agent() -> None:
+            for _ in range(7):
+                llm.usage.calls += 1
+                llm.usage.cost_usd += 0.01
+                try:
+                    await studio.save_cost(run)
+                except RuntimeError:
+                    pass                                                        # доля вернётся и уйдёт со следующей записью
+                await asyncio.sleep(0)
+        await asyncio.gather(*(agent() for _ in range(6)))                      # как ask под asyncio.gather
+        await studio.save_cost(run, force=True)
+        self.assertEqual(sum(saved), 42)                                        # ни дважды, ни потерь
+        self.assertAlmostEqual(run.saved_cost, 0.42)
 
 
 class ClaudeLimitsConfigCase(unittest.TestCase):

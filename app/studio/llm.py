@@ -279,25 +279,32 @@ class ClaudeLLM:
         self.usage.fallbacks += 1
         return offline()
 
+    async def _send(self, system: str, prompt: str, schema: dict[str, Any], effort: str) -> Any:
+        return await asyncio.wait_for(self._client.beta.messages.create(
+            model=self.model,
+            max_tokens=16000,
+            system=system,
+            messages=[{"role": "user", "content": prompt}],
+            thinking={"type": "adaptive"},
+            output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+            cache_control={"type": "ephemeral"},
+            # если классификатор безопасности откажет, запрос сам повторится на рекомендованной модели
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            timeout=self._timeout,
+        ), self.deadline)
+
     async def _ask(self, system: str, prompt: str, schema: dict[str, Any], effort: str) -> tuple[dict[str, Any] | None, float | None]:
         """Один запрос. Ответ — (данные, None); сбой — (None, пауза перед повтором или None, если не повторять)."""
         errors = self._anthropic
         started = time.monotonic()
         retry: float | None = None
         try:
-            response = await asyncio.wait_for(self._client.beta.messages.create(
-                model=self.model,
-                max_tokens=16000,
-                system=system,
-                messages=[{"role": "user", "content": prompt}],
-                thinking={"type": "adaptive"},
-                output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
-                cache_control={"type": "ephemeral"},
-                # если классификатор безопасности откажет, запрос сам повторится на рекомендованной модели
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-                timeout=self._timeout,
-            ), self.deadline)
+            response = await self._send(system, prompt, schema, effort)
+        except asyncio.CancelledError:              # проход отменили снаружи: исход неизвестен — проба свободна
+            if self.breaker is not None:
+                self.breaker.release()
+            raise
         except (errors.APITimeoutError, TimeoutError) as exc:
             self.usage.timeouts += 1
             stage = "подключения" if isinstance(exc.__cause__, self._httpx.ConnectTimeout) else "ответа"

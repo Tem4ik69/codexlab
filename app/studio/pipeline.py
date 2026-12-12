@@ -520,10 +520,17 @@ class Studio:
         usage = getattr(run.llm, "usage", None)
         if usage is None:
             return
-        calls, cost = usage.calls - run.saved_calls, usage.cost_usd - run.saved_cost
+        now_calls, now_cost = usage.calls, usage.cost_usd
+        calls, cost = now_calls - run.saved_calls, now_cost - run.saved_cost
         if (calls >= COST_SAVE_EVERY or force) and (calls or cost):
-            await self.store.add_cost(run.project.id, calls, cost)
-            run.saved_calls, run.saved_cost = usage.calls, usage.cost_usd
+            # Агенты работают параллельно (gather): свою долю отмечаем до await, чтобы соседний вызов не записал её
+            # второй раз; не записалось — возвращаем долю, её запишет следующий.
+            run.saved_calls, run.saved_cost = run.saved_calls + calls, run.saved_cost + cost
+            try:
+                await self.store.add_cost(run.project.id, calls, cost)
+            except BaseException:
+                run.saved_calls, run.saved_cost = run.saved_calls - calls, run.saved_cost - cost
+                raise
 
     async def _close(self, run: Run) -> None:
         try:
