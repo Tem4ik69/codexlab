@@ -164,3 +164,102 @@ class BackupSignalsCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """/api/health машины: роль и бот — из настроек сервера (server.role, server.bot)."""
+
+    def do_GET(self):  # noqa: N802
+        import json
+
+        body = json.dumps({"ok": True, "role": self.server.role, "bot": self.server.bot}).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@unittest.skipUnless(shutil.which("curl"), "нужен curl")
+class WatchCase(unittest.TestCase):
+    """watch.sh: проверяет машину и шлёт итог в Healthchecks — успех или /fail с причинами."""
+
+    def setUp(self):
+        PingHandler.hits = []
+        self.servers = []
+        self.ping = self._serve(PingHandler, "127.0.0.1", 0)
+        self.web = self._serve(HealthHandler, "127.0.0.1", 0, role="web", bot=False)
+        self.port = self.web.server_port
+        self.home = Path(tempfile.mkdtemp())
+        (self.home / "env").mkdir()
+        (self.home / "env" / "compose.env").write_text("ADMIN_IP=127.0.0.2\n")
+        (self.home / "env" / "watch.env").write_text(
+            f"HC_PING_WATCH=http://127.0.0.1:{self.ping.server_port}/m\n")
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.docker(ok=True)
+
+    def _serve(self, handler, host, port, **attrs):
+        server = HTTPServer((host, port), handler)
+        for name, value in attrs.items():
+            setattr(server, name, value)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.servers.append(server)
+        return server
+
+    def tearDown(self):
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+        shutil.rmtree(self.home)
+
+    def docker(self, ok: bool):
+        """Заглушка docker: контейнер базы есть, pg_isready — да или нет."""
+        (self.bin / "docker").write_text(
+            "#!/bin/sh\nif [ \"$1\" = ps ]; then echo db1; exit 0; fi\n" + ("exit 0\n" if ok else "exit 1\n"))
+        (self.bin / "docker").chmod(0o755)
+
+    def watch(self, role, disk_max=100):
+        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "CODEXLAB_HOME": str(self.home),
+               "WATCH_PORT": str(self.port), "WATCH_DISK_MAX": str(disk_max),
+               "WATCH_CADDY_ADMIN": f"http://127.0.0.1:{self.port}/config/"}
+        return subprocess.run(["bash", str(UZCLOUD / "watch.sh"), role], env=env, capture_output=True, text=True)
+
+    def test_web_all_good(self):
+        self._serve(HealthHandler, "127.0.0.2", self.port, role="admin", bot=True)
+        result = self.watch("web")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        [(path, body)] = PingHandler.hits
+        self.assertEqual(path, "/m")
+        self.assertIn("всё в порядке", body)
+        self.assertIn("админка по частной сети — да", body)
+
+    def test_web_admin_down_and_disk_full(self):
+        result = self.watch("web", disk_max=0)        # машины админки нет на 127.0.0.2
+        self.assertNotEqual(result.returncode, 0)
+        [(path, body)] = PingHandler.hits
+        self.assertEqual(path, "/m/fail")
+        self.assertIn("admin не отвечает", body)
+        self.assertIn("диск заполнен", body)
+
+    def test_admin_bot_off_and_database_down(self):
+        self.web.role = "admin"                       # админка — на ADMIN_IP; здесь 127.0.0.2
+        self._serve(HealthHandler, "127.0.0.2", self.port, role="admin", bot=False)
+        (self.home / "env" / "app.env").write_text("BOT_TOKEN=123:abc\n")
+        self.docker(ok=False)
+        result = self.watch("admin")
+        self.assertNotEqual(result.returncode, 0)
+        [(path, body)] = PingHandler.hits
+        self.assertEqual(path, "/m/fail")
+        self.assertIn("бот выключен", body)
+        self.assertIn("база не принимает соединения", body)
+        self.assertNotIn("123:abc", body)             # токен — не в сигнал
+
+    def test_no_address_no_signal(self):
+        (self.home / "env" / "watch.env").unlink()
+        result = self.watch("web")
+        self.assertNotEqual(result.returncode, 0)    # админки нет — сбой, но слать некуда
+        self.assertEqual(PingHandler.hits, [])
+        self.assertIn("ОШИБКА web", result.stdout)
+

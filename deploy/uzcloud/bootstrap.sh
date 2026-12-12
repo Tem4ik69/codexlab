@@ -32,7 +32,8 @@
 #   прежние стираются): под ним кнопка релиза выкладывает сайт;
 # - каталог /opt/codexlab (настройки — env/, права 700);
 # - подкачка 2 ГБ: у машин по 2 ГБ памяти;
-# - машине админки — gpg и cron для резервных копий базы (backup.sh).
+# - cron — присмотр за машиной (watch.sh); машине админки — ещё gpg для
+#   резервных копий базы (backup.sh).
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -59,7 +60,8 @@ case "$ROLE" in
 esac
 echo "── Роль машины: $ROLE"
 
-extra_packages=()
+# cron — обеим: присмотр за машиной (watch.sh); машине админки ещё gpg для копий базы
+extra_packages=(cron)
 if [ "$ROLE" = admin ]; then
     extra_packages=(gnupg cron)
 fi

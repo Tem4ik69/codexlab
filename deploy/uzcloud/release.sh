@@ -320,6 +320,19 @@ docker image ls "$IMAGE" --format '{{.Tag}}' | grep -vxF "$TAG" | grep -vxF "${p
         docker image rm "$IMAGE:$old" > /dev/null 2>&1 || true
     done || true
 
+echo "── Присмотр за машиной — в расписание (watch.sh, раз в 5 минут)"
+if command -v crontab > /dev/null; then
+    {
+        crontab -l 2>/dev/null | grep -v '# codexlab-watch' || true
+        echo "*/5 * * * * bash $CURRENT/watch.sh $ROLE > $APP_HOME/watch.log 2>&1 # codexlab-watch"
+    } | crontab -
+    if [ ! -s "$ENV_DIR/watch.env" ]; then
+        echo "ВНИМАНИЕ: нет $ENV_DIR/watch.env — о сбое машины никто не узнает (секрет HC_PING_$(tr '[:lower:]' '[:upper:]' <<< "$ROLE") в GitHub)." >&2
+    fi
+else
+    echo "ВНИМАНИЕ: на машине нет cron — присмотр не работает. Подготовьте машину заново (галочка «подготовить машины»)." >&2
+fi
+
 # Слои без имени (прежние сборки того же тега) — не копятся на диске
 docker image prune -f > /dev/null 2>&1 || true
 
