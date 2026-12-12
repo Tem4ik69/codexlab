@@ -40,6 +40,9 @@ VERIFY_TYPES = {".html": "text/html", ".xml": "application/xml", ".txt": "text/p
 PROJECTS = {"landing": "Лендинг", "corp": "Сайт компании", "shop": "Интернет-магазин",
             "app": "Веб-сервис с кабинетом", "bot": "Telegram-бот"}
 CLIENT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+ORDER_SURGE = 120          # новых заявок в час со всех адресов: дальше — сообщение админу о наплыве
+ORDER_HARD = 600           # новых заявок в час со всех адресов: дальше приём закрывается до конца часа
+ORDER_TRAP = "website"     # скрытое поле формы: человек его не видит и не заполняет, бот заполняет
 # Шаги воронки. «order» сайт прислать не может: его считает сам сервер, когда заявка сохранена.
 SITE_EVENTS = ("visit", "brief_start", "brief_done")
 TASHKENT = timezone(timedelta(hours=5))
@@ -217,8 +220,16 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
                site: SiteContent | None = None, tasks: Health | None = None) -> web.Application:
     # Страница сайта: вёрстка из site/index.html, тексты и цены — последняя публикация из админки в базе.
     site = site or SiteContent(cfg.index_file, SiteStore(storage.db))
-    order_limit = RateLimiter(limit=5, window=600)        # 5 заявок за 10 минут с одного адреса
-    order_total = RateLimiter(limit=120, window=3600)     # и не больше 120 в час со всех адресов
+    order_limit = RateLimiter(limit=5, window=600)        # 5 заявок за 10 минут с одного адреса (и попаданий в ловушку)
+    # Со всех адресов считаются только новые заявки, прошедшие проверки: ловушка, дубли и отказы общий счётчик не тратят.
+    # После ORDER_SURGE в час приём не закрывается — админ получает одно сообщение о наплыве; закрывается только
+    # на ORDER_HARD в час, чтобы бот со сменой адресов не завалил базу и чат. Порог высокий, чтобы бот не мог
+    # дёшево выключить приём настоящих заявок. Бот с десятками адресов может набрать и его — без капчи это остаётся.
+    order_total = RateLimiter(limit=ORDER_HARD, window=3600)
+    order_surge_alert = RateLimiter(limit=1, window=3600)  # о наплыве — одно сообщение в час
+    order_closed_alert = RateLimiter(limit=1, window=3600)  # о закрытом приёме — тоже одно в час
+    trap_log = RateLimiter(limit=1, window=600)            # о ловушке — в журнал не чаще раза в 10 минут
+    trapped = {"count": 0}
     auth_fails = RateLimiter(limit=5, window=900)         # 5 неверных паролей за 15 минут
     auth_total = RateLimiter(limit=30, window=3600)       # и не больше 30 в час со всех адресов: адрес можно подделать
     auth_alerts = RateLimiter(limit=10, window=3600)      # о неверном пароле — не больше 10 сообщений в час, чтобы не засыпать чат
@@ -355,7 +366,14 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
 
     async def order(request: web.Request) -> web.Response:
         ip = client_ip(request, cfg.trust_proxy, cfg.trusted_proxies)
-        if order_limit.blocked(ip) or order_total.blocked("all"):
+        if order_limit.blocked(ip):
+            return _json_error(429, "Слишком много заявок. Попробуйте позже.")
+        if order_total.blocked("all"):
+            if not order_closed_alert.blocked("all"):
+                order_closed_alert.hit("all")
+                log.warning("приём заявок закрыт до часа: %s новых заявок за час", order_total.count("all"))
+                on_admin_action(f"🚨 Приём заявок с сайта закрыт: {ORDER_HARD} новых заявок за час.\n"
+                                "Похоже на бота. Откроется, когда поток спадёт. Клиенты видят просьбу подождать, скачать ТЗ или написать в Telegram.")
             return _json_error(429, "Слишком много заявок. Попробуйте позже.")
         if (request.content_length or 0) > MAX_ORDER_BYTES:
             return _json_error(413, "Заявка слишком большая.")
@@ -368,6 +386,13 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
             return _json_error(400, "Заявка должна быть в формате JSON.")
         if not isinstance(data, dict) or not isinstance(data.get("brief"), dict):
             return _json_error(400, "В заявке нет ответов клиента.")
+        if data.get(ORDER_TRAP):                  # ловушка: отвечаем как обычно, но заявку не сохраняем и не шлём
+            order_limit.hit(ip)
+            trapped["count"] += 1
+            if not trap_log.blocked("all"):
+                trap_log.hit("all")
+                log.info("заявка с заполненной ловушкой отброшена, адрес %s; всего с запуска: %s", ip, trapped["count"])
+            return web.json_response({"ok": True})
 
         brief = data["brief"]
         client_id = data.get("id") if isinstance(data.get("id"), str) else ""
@@ -385,7 +410,6 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
             return _json_error(400, "Нужен телефон или ник в Telegram.")
 
         order_limit.hit(ip)
-        order_total.hit("all")
         number, created = await storage.add_order(
             client_id=client_id, name=name, phone=phone, telegram=telegram,
             project=PROJECTS.get(str(brief.get("type")), "Проект"), estimate=_estimate_text(data.get("estimate")),
@@ -393,6 +417,13 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         )
         if created:
             log.info("заявка сохранена: номер %s", number)       # без имени и контактов: в журнал они не попадают
+            order_total.hit("all")
+            total = order_total.count("all")
+            if total >= ORDER_SURGE and not order_surge_alert.blocked("all"):
+                order_surge_alert.hit("all")
+                log.warning("наплыв заявок: %s новых за час", total)
+                on_admin_action(f"📈 Много заявок с сайта: {total} новых за час. Возможно, бот.\n"
+                                f"Приём продолжается; закроется на час, если наберётся {ORDER_HARD}.")
             await storage.bump("order", today())
             on_new_order()
         return web.json_response({"ok": True, "number": number})

@@ -7,7 +7,7 @@ import logging
 import re
 from pathlib import Path
 from typing import Any, Awaitable, Callable
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from aiohttp import web
 
@@ -38,6 +38,25 @@ async def _read_limited(request: web.Request, limit: int) -> bytes | None:
             return None
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def from_site_page(request: web.Request, slug: str) -> bool:
+    """Заявка пришла со страницы этого сайта клиента на нашем же адресе.
+
+    Форма сайта шлёт заявку fetch-ом с той же страницы (/sites/<slug>/), а браузер к POST всегда добавляет Origin;
+    при нашей Referrer-Policy (strict-origin-when-cross-origin) на тот же адрес идёт и полный Referer. Origin обязателен
+    и должен совпадать с адресом сервера; Referer, если он есть, должен вести на страницу этого же сайта.
+    Отсекает отправку чужими страницами и простые скрипты; заголовки подделываемы, поэтому это не замена лимитам."""
+    host = request.host.lower()
+    origin = urlsplit(request.headers.get("Origin", ""))
+    if origin.scheme not in ("http", "https") or origin.netloc.lower() != host or origin.path not in ("", "/"):
+        return False
+    referer = request.headers.get("Referer")
+    if referer:
+        ref = urlsplit(referer)
+        if ref.netloc.lower() != host or not (ref.path == f"/sites/{slug}" or ref.path.startswith(f"/sites/{slug}/")):
+            return False
+    return True
 
 
 def _clean(value: Any, limit: int) -> str:
@@ -71,6 +90,10 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
     """Адреса студии. public — для посетителей (сайты клиентов, заявки с них, страница проекта по ссылке, новости),
     admin — совет агентов и служебное API по паролю. На двух машинах первые — на машине сайта, вторые — админки."""
     lead_limit = limiter(5, 600)              # 5 заявок за 10 минут с одного адреса на сайты клиентов
+    # и 100 в час на один сайт со всех адресов. Считаются только сохранённые заявки. Порог заметно выше того, что
+    # успевает один адрес (30 в час), — один отправитель сайт не закроет. Если лимит набран, форма сайта получает
+    # отказ и сама предлагает написать владельцу в Telegram или на почту — клиент не теряется.
+    site_limit = limiter(100, 3600)
 
     def admin_only(handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
         async def wrapped(request: web.Request) -> web.StreamResponse:
@@ -104,6 +127,10 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         project = await store.by_slug(slug) if SLUG.match(slug) else None
         if project is None or not project.version:
             return _error(404, "Сайт не найден.")
+        if not from_site_page(request, slug):
+            return _error(403, "Заявку можно отправить только со страницы сайта.")
+        if site_limit.blocked(slug):
+            return _error(429, "Слишком много заявок. Попробуйте позже.")
         raw = await _read_limited(request, 8 * 1024)
         if raw is None:
             return _error(413, "Заявка слишком большая.")
@@ -114,11 +141,13 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         if not isinstance(data, dict):
             return _error(400, "Пустая заявка.")
         if data.get("website"):                       # скрытое поле: его заполняют только боты
+            lead_limit.hit(ip)                        # общий лимит сайта ловушка не тратит
             return web.json_response({"ok": True})
         name, phone, message = _clean(data.get("name"), 80), _clean(data.get("phone"), 30), _clean(data.get("message"), 1000)
         if not name or sum(ch.isdigit() for ch in phone) < 7:
             return _error(400, "Нужны имя и телефон.")
         lead_limit.hit(ip)
+        site_limit.hit(slug)
         await store.add_lead(project.id, name, phone, message)
         wake_worker()
         return web.json_response({"ok": True})

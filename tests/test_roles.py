@@ -174,9 +174,11 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
                  ("GET", f"/api/studio/p/{self.token}/feed", None), ("POST", "/api/event", {"name": "visit"}),
                  ("POST", "/api/event", {"name": "visit"}), ("POST", "/api/order", order), ("POST", "/api/order", order),
                  ("POST", "/api/sites/bakery/lead", {"name": "Аня", "phone": "+998901234567", "message": "Торт"})]
+        origin = str(self.client.make_url("")).rstrip("/")
+        page = {"Origin": origin, "Referer": f"{origin}/sites/bakery/"}             # заявку сайта шлёт его страница
         for method, path, body in calls:
             with self.subTest(method=method, path=path):
-                response = await self.client.request(method, path, json=body)
+                response = await self.client.request(method, path, json=body, headers=page if path.endswith("/lead") else None)
                 self.assertEqual(response.status, 200, await response.text())
         numbers = [(await (await self.client.post("/api/order", json=order)).json())["number"] for _ in range(2)]
         self.assertEqual(numbers[0], numbers[1])                                   # повтор — тот же номер

@@ -1807,6 +1807,7 @@ html[data-page="brief"] #brief{padding-top:64px}
           </div>
           <fieldset><legend>Как удобнее</legend><div class="opts" id="optChannel"></div></fieldset>
           <label class="f"><span>Что ещё важно знать</span><textarea class="in" name="note" maxlength="800"></textarea></label>
+          <input class="sr" name="hp_extra" tabindex="-1" autocomplete="off" aria-hidden="true">
           <label class="consent"><input type="checkbox" name="consent" value="1"><span>Согласен на обработку персональных данных для связи по этой заявке. <button type="button" class="link-like" data-privacy>Политика конфиденциальности</button><small>Черновик хранится только в вашем браузере, пока вы его не отправите.</small></span></label>
         </section>
 
@@ -4511,6 +4512,7 @@ ${PG('brief', `<section class="brief" id="brief">
           </div>
           <fieldset><legend>Как удобнее</legend><div class="opts" id="optChannel"></div></fieldset>
           <label class="f"><span>Что ещё важно знать</span><textarea class="in" name="note" maxlength="800"></textarea></label>
+          <input class="sr" name="hp_extra" tabindex="-1" autocomplete="off" aria-hidden="true">
           <label class="consent"><input type="checkbox" name="consent" value="1"><span>Согласен на обработку персональных данных для связи по этой заявке. <button type="button" class="link-like" data-privacy>Политика конфиденциальности</button><small>Черновик хранится только в вашем браузере, пока вы его не отправите.</small></span></label>
         </section>
 
@@ -4949,7 +4951,7 @@ async function sendOrder(button) {
   try {
     const response = await fetch(orderUrl(), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: S.oid, brief: { ...S, step: undefined, consent: undefined, oid: undefined, sentNo: undefined }, text: docText(buildDoc(S)), estimate: estimate(S), sentAt: new Date().toISOString() })
+      body: JSON.stringify({ id: S.oid, brief: { ...S, step: undefined, consent: undefined, oid: undefined, sentNo: undefined }, text: docText(buildDoc(S)), estimate: estimate(S), sentAt: new Date().toISOString(), website: form && form.elements.hp_extra ? form.elements.hp_extra.value : '' })
     });
     if (response.status === 429) { toast(tr('Слишком много заявок подряд. Попробуйте через несколько минут.')); return; }
     if (!response.ok) throw new Error('HTTP ' + response.status);
