@@ -26,7 +26,7 @@ from app.news import Broadcaster, NewsStore
 from app.rates import RateService
 from app.site_content import SiteContent, SiteStore
 from app.storage import Storage
-from app.studio.llm import LLMFactory, day_start_utc
+from app.studio.llm import LLMFactory
 from app.studio.pipeline import Studio
 from app.studio.store import StudioStore
 from app.studio.worker import StudioWorker
@@ -54,6 +54,12 @@ async def run(cfg: Config) -> None:
         await serve(cfg, db)
     finally:
         await db.close()
+
+
+def studio_llm(cfg: Config, alert: Callable[[str], None]) -> LLMFactory:
+    """Claude для агентов: таймаут, общий дневной потолок и тревоги администраторам (alert — Notifier.alert)."""
+    return LLMFactory(model=cfg.studio_model, max_calls=cfg.studio_max_calls, enabled=cfg.claude_enabled,
+                      timeout=cfg.claude_timeout, daily_calls=cfg.claude_daily_calls, on_alert=alert)
 
 
 async def serve(cfg: Config, db: Database) -> None:
@@ -89,13 +95,7 @@ async def serve(cfg: Config, db: Database) -> None:
     studio: Studio | None = None
     if cfg.studio_enabled:
         studio_store = StudioStore(db)
-        llm = LLMFactory(model=cfg.studio_model, max_calls=cfg.studio_max_calls, enabled=cfg.claude_enabled,
-                         timeout=cfg.claude_timeout, daily_calls=cfg.claude_daily_calls, on_alert=notifier.alert)
-        if background and cfg.claude_enabled:
-            try:                              # дневной потолок после перезапуска — не с нуля, а по данным базы
-                llm.budget.restore(await studio_store.calls_since(day_start_utc()))
-            except Exception as exc:
-                log.warning("вызовы Claude за сегодня из базы не прочитаны: %s", type(exc).__name__)
+        llm = studio_llm(cfg, notifier.alert)
         studio = Studio(studio_store, llm, debate_rounds=cfg.debate_rounds, trusted_chats=cfg.admin_users)
         worker = StudioWorker(studio, studio_store, bot, cfg.public_url, cfg.studio_concurrency)
         studio_ctx = StudioContext(store=studio_store, studio=studio, news=news,

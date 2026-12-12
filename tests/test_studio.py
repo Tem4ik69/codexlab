@@ -133,19 +133,20 @@ class PipelineCase(unittest.IsolatedAsyncioTestCase):
     def studio(self, llm: RecordingLLM) -> Studio:
         return Studio(self.store, lambda: llm)
 
-    async def test_calls_since_restores_daily_budget(self) -> None:
-        old = await self.store.create_project(BRIEF, "old")
-        fresh = await self.store.create_project(BRIEF, "fresh")
-        await self.store.add_cost(old.id, 30, 0.5)
-        await self.store.add_cost(fresh.id, 12, 0.2)
-        await self.store.update(fresh.id, status="done")
-        since = (await self.store.get(fresh.id)).updated_at
-        await self.db_backdate(old.id)
-        self.assertEqual(await self.store.calls_since(since), 12)              # вчерашний проект не считается
-
-    async def db_backdate(self, project_id: int) -> None:
-        await self.store._run(lambda conn: conn.execute("UPDATE projects SET updated_at = %s WHERE id = %s",
-                                                        ("2000-01-01T00:00:00+00:00", project_id)))
+    async def test_spending_is_saved_even_if_build_fails(self) -> None:
+        class Failing(RecordingLLM):
+            async def json(self, **kw: Any) -> dict:
+                self.usage.calls += 1
+                self.usage.cost_usd += 0.01
+                if self.usage.calls == 25:
+                    raise RuntimeError("сборка упала")
+                return await super().json(**kw)
+        project = await self.store.create_project(BRIEF, "fails", chat_id=7)
+        with self.assertRaises(RuntimeError):
+            await self.studio(Failing()).create(project)
+        saved = await self.store.get(project.id)
+        self.assertEqual(saved.calls, 25)                                       # и до сбоя, и в момент сбоя
+        self.assertAlmostEqual(saved.cost_usd, 0.25)
 
     async def test_full_run_debate_tasks_and_publish(self) -> None:
         llm = RecordingLLM()
@@ -508,10 +509,14 @@ def timeout_error() -> Exception:
     return anthropic.APITimeoutError(request=httpx2.Request("POST", "https://x"))
 
 
-def connection_error() -> Exception:
+def connection_error(cause: str = "ConnectError") -> Exception:
+    """Ошибка связи, как её делает SDK: причина — исключение httpx (не подключились или оборвалось посреди ответа)."""
     import anthropic
     import httpx2
-    return anthropic.APIConnectionError(request=httpx2.Request("POST", "https://x"))
+    request = httpx2.Request("POST", "https://x")
+    error = anthropic.APIConnectionError(request=request)
+    error.__cause__ = getattr(httpx2, cause)("сбой", request=request)
+    return error
 
 
 def utc(text: str):
@@ -589,15 +594,17 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual((llm.usage.calls, llm.usage.refused), (1, 1))
 
-    async def test_timeout_is_not_retried(self) -> None:
+    async def test_timeout_is_not_retried_and_logged_with_real_time(self) -> None:
         client, calls = self.fake(timeout_error())
         llm = self.llm(client)
-        self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+        with self.assertLogs("site.studio.llm", "WARNING") as logs:
+            self.assertEqual(await self.ask(llm), {"message": "офлайн"})
         self.assertEqual(len(calls), 1)                                         # долгий ответ не оплачиваем дважды
         self.assertEqual((llm.usage.timeouts, llm.usage.fallbacks), (1, 1))
+        self.assertIn("таймаут ответа через 0.0 с", logs.output[0])            # фактическое время, а не настройка
 
-    async def test_429_5xx_and_disconnect_retried_once(self) -> None:
-        for error in (http_error(429), http_error(500), connection_error()):
+    async def test_429_5xx_and_failed_connect_retried_once(self) -> None:
+        for error in (http_error(429), http_error(500), connection_error("ConnectError")):
             with self.subTest(error=type(error).__name__):
                 client, calls = self.fake(error)
                 llm = self.llm(client)
@@ -605,9 +612,13 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((len(calls), llm.usage.calls), (2, 2))         # один повтор, не больше
                 client, calls = self.fake(error, OK_TEXT)
                 self.assertEqual(await self.ask(self.llm(client)), {"message": "Привет", "score": 9})
-        client, calls = self.fake(http_error(400))                              # ошибка запроса — повтор бесполезен
-        await self.ask(self.llm(client))
-        self.assertEqual(len(calls), 1)
+
+    async def test_bad_request_and_broken_response_not_retried(self) -> None:
+        for error in (http_error(400), connection_error("RemoteProtocolError"), connection_error("ReadError")):
+            with self.subTest(error=type(error.__cause__ or error).__name__):
+                client, calls = self.fake(error)
+                await self.ask(self.llm(client))
+                self.assertEqual(len(calls), 1)                                 # оборвалось посреди ответа — мог быть оплачен
 
     async def test_real_sdk_does_not_retry_by_itself(self) -> None:
         import anthropic
@@ -615,24 +626,32 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         from unittest import mock
         from app.studio.llm import ClaudeLLM
         requests: list[int] = []
-        status = [429]
+        mode = ["429"]
 
         def handler(request: Any) -> Any:
             requests.append(1)
-            if status[0] == 0:
+            if mode[0] == "read":
                 raise httpx2.ReadTimeout("долго", request=request)
-            return httpx2.Response(status[0], headers={"retry-after": "0"}, json={"type": "error", "error": {"type": "x", "message": "x"}})
+            if mode[0] == "connect":
+                raise httpx2.ConnectTimeout("не подключились", request=request)
+            if mode[0] == "refused":
+                raise httpx2.ConnectError("отказ", request=request)
+            return httpx2.Response(429, headers={"retry-after": "0"}, json={"type": "error", "error": {"type": "x", "message": "x"}})
         real = anthropic.AsyncAnthropic
         sdk = lambda **kw: real(api_key="sk-test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)), **kw)
         with mock.patch.object(anthropic, "AsyncAnthropic", sdk):
             llm = ClaudeLLM()
-        self.assertEqual(await self.ask(llm), {"message": "офлайн"})
-        self.assertEqual(len(requests), 2)                                      # 429: наш единственный повтор
-        requests.clear()
-        status[0] = 0
-        self.assertEqual(await self.ask(llm), {"message": "офлайн"})
-        self.assertEqual(len(requests), 1)                                      # таймаут: SDK не повторяет
-        self.assertEqual(llm.usage.timeouts, 1)
+        llm.retry_delay = 0
+        expected = {"429": (2, None), "read": (1, "таймаут ответа"), "connect": (1, "таймаут подключения"), "refused": (2, None)}
+        for name, (count, text) in expected.items():
+            with self.subTest(mode=name):
+                mode[0] = name
+                requests.clear()
+                with self.assertLogs("site.studio.llm", "WARNING") as logs:
+                    self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+                self.assertEqual(len(requests), count)                          # SDK сам не повторяет; наш повтор — один
+                if text:
+                    self.assertIn(text, logs.output[0])
 
     async def test_hanging_call_is_cut_by_deadline(self) -> None:
         class Messages:
@@ -665,33 +684,91 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         await self.ask(factory())
         self.assertEqual(len(alerts), 2)                                        # новые сутки — снова
 
-    async def test_breaker_pauses_all_projects_after_three_failures(self) -> None:
+    def breaker_factory(self, *outcomes: Any) -> tuple[Any, list, list[str], list[float]]:
         from app.studio.llm import LLMFactory
         alerts: list[str] = []
-        client, calls = self.fake(timeout_error())
+        client, calls = self.fake(*outcomes)
         factory = LLMFactory(make_client=lambda: client, on_alert=alerts.append)
         clock = [1000.0]
         factory.breaker.clock = lambda: clock[0]
+        return factory, calls, alerts, clock
+
+    async def test_breaker_pauses_all_projects_after_three_failures(self) -> None:
+        factory, calls, alerts, clock = self.breaker_factory(timeout_error())
         first, second = factory(), factory()
         for llm in (first, second, first):
             await self.ask(llm)
         self.assertEqual((len(calls), len(alerts)), (3, 1))
         self.assertEqual(await self.ask(factory()), {"message": "офлайн"})      # пауза: запрос не уходит
         self.assertEqual(len(calls), 3)
-        clock[0] += 600                                                         # пауза кончилась — запросы снова идут
+        factory.breaker.failure()                                               # поздний сбой во время паузы
+        factory.breaker.failure()
+        self.assertEqual(len(alerts), 1)                                        # не считается и второй тревоги нет
+        clock[0] += 600                                                         # пауза кончилась — пробный запрос
         await self.ask(second)
-        self.assertEqual((len(calls), len(alerts)), (4, 1))
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(factory.breaker.blocked())                              # проба не прошла — новая пауза
+        self.assertEqual(len(alerts), 1)
+
+    async def test_breaker_lets_one_probe_and_others_wait(self) -> None:
+        factory, calls, alerts, clock = self.breaker_factory(timeout_error(), timeout_error(), timeout_error(), OK_TEXT)
+        llm = factory()
+        for _ in range(3):
+            await self.ask(llm)
+        clock[0] += 600
+        gate = asyncio.Event()
+        create = llm._client.beta.messages.create
+
+        async def slow(**kw: Any) -> Any:
+            await gate.wait()
+            return await create(**kw)
+        llm._client.beta.messages.create = slow
+        probe = asyncio.create_task(self.ask(llm))
+        await asyncio.sleep(0)
+        self.assertEqual(await self.ask(factory()), {"message": "офлайн"})      # пока проба в пути — без запроса
+        gate.set()
+        self.assertEqual(await probe, {"message": "Привет", "score": 9})
+        self.assertFalse(factory.breaker.blocked())                             # проба прошла — снова работаем
+        self.assertEqual(len(calls), 4)
+
+    async def test_breaker_counts_only_link_and_server_failures(self) -> None:
+        for outcome, trips in ((http_error(400), False), (TypeError("наш сбой"), False), (http_error(401), True),
+                               (http_error(500), True), (connection_error("ReadError"), True)):
+            with self.subTest(outcome=repr(outcome)[:40]):
+                factory, calls, alerts, clock = self.breaker_factory(outcome)
+                factory.crash_alarm.on_alert = None
+                llm = factory()
+                llm.retry_delay = 0
+                for _ in range(3):
+                    await self.ask(llm)
+                self.assertEqual(factory.breaker.blocked(), trips)
 
     async def test_success_resets_breaker(self) -> None:
-        from app.studio.llm import LLMFactory
-        alerts: list[str] = []
-        client, calls = self.fake(timeout_error(), timeout_error(), OK_TEXT, timeout_error(), timeout_error(), OK_TEXT)
-        factory = LLMFactory(make_client=lambda: client, on_alert=alerts.append)
+        factory, calls, alerts, clock = self.breaker_factory(timeout_error(), timeout_error(), OK_TEXT,
+                                                             timeout_error(), timeout_error(), OK_TEXT)
         llm = factory()
         for _ in range(6):
             await self.ask(llm)
         self.assertEqual((len(calls), alerts), (6, []))
         self.assertFalse(factory.breaker.blocked())
+
+    async def test_model_text_never_reaches_log(self) -> None:
+        class Odd:
+            content, stop_reason, usage = None, "end_turn", None               # SDK вернул что-то странное
+
+        class Messages:
+            async def create(self, **kw: Any) -> Any:
+                return Odd()
+
+        class Client:
+            class beta:
+                messages = Messages()
+        for client in (self.fake("секрет модели")[0], Client()):
+            llm = self.llm(client)
+            with self.assertLogs("site.studio.llm", "INFO") as logs:
+                self.assertEqual(await self.ask(llm), {"message": "офлайн"})
+            self.assertFalse(any("секрет" in line for line in logs.output))
+            self.assertFalse(any(r.exc_info for r in logs.records))
 
     async def test_daily_budget_caps_all_projects_and_alerts(self) -> None:
         from app.studio.llm import LLMFactory
@@ -715,30 +792,15 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first.usage.calls, first.usage.refused), (3, 1))     # отказ — не вызов и не стоимость
 
     async def test_daily_budget_resets_at_tashkent_midnight(self) -> None:
-        from app.studio.llm import DailyBudget, day_start_utc, tashkent_day
+        from app.studio.llm import DailyBudget, tashkent_day
         self.assertEqual(tashkent_day(utc("2026-12-12T18:59:00+00:00")), "2026-12-12")
         self.assertEqual(tashkent_day(utc("2026-12-12T19:30:00+00:00")), "2026-12-13")
-        self.assertEqual(day_start_utc(utc("2026-12-12T19:30:00+00:00")), "2026-12-12T19:00:00+00:00")
         now = [utc("2026-12-12T18:59:00+00:00")]
         budget = DailyBudget(1, clock=lambda: now[0])
         self.assertTrue(budget.take())
         self.assertFalse(budget.take())
         now[0] = utc("2026-12-12T19:30:00+00:00")                               # в Ташкенте уже 13-е, 00:30
         self.assertTrue(budget.take())
-
-    def test_restore_from_database_count(self) -> None:
-        from app.studio.llm import DailyBudget
-        alerts: list[str] = []
-        budget = DailyBudget(5, alerts.append)
-        budget.restore(4)                                                       # 80 % пройдено до перезапуска — без тревоги
-        self.assertEqual(alerts, [])
-        self.assertTrue(budget.take())
-        self.assertEqual(len(alerts), 1)
-        self.assertIn("исчерпан", alerts[0])
-        self.assertFalse(budget.take())
-        over = DailyBudget(5)
-        over.restore(12)
-        self.assertFalse(over.take())
 
     async def test_daily_budget_off_by_default(self) -> None:
         from app.studio.llm import LLMFactory
@@ -762,7 +824,41 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("исчерпан", alerts[0])
 
 
+class SpendingSaveCase(unittest.IsolatedAsyncioTestCase):
+    async def test_spending_saved_every_ten_calls_and_at_the_end(self) -> None:
+        from app.studio.pipeline import Run
+        saved: list[tuple[int, int]] = []
+
+        class Store:
+            async def add_cost(self, project_id: int, calls: int, cost: float) -> None:
+                saved.append((project_id, calls))
+        llm = OfflineLLM()
+        run = Run(project=type("P", (), {"id": 5})(), llm=llm, spec={})          # type: ignore[arg-type]
+        studio = Studio(Store(), lambda: llm)                                   # type: ignore[arg-type]
+        for _ in range(23):
+            llm.usage.calls += 1
+            await studio.save_cost(run)
+        self.assertEqual(saved, [(5, 10), (5, 10)])
+        await studio.save_cost(run, force=True)
+        await studio.save_cost(run, force=True)                                 # повторно — ничего нового
+        self.assertEqual(saved, [(5, 10), (5, 10), (5, 3)])
+
+
 class ClaudeLimitsConfigCase(unittest.TestCase):
+    def test_main_wires_alerts_and_budget(self) -> None:
+        from app.bot import Notifier
+        from app.main import studio_llm
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp), claude_daily_calls=1, claude_timeout=150)
+        notifier = Notifier(cfg, None, None)                                    # type: ignore[arg-type]
+        factory = studio_llm(cfg, notifier.alert)
+        self.assertEqual((factory.budget.limit, factory.timeout), (1, 150))
+        factory.budget.take()                                                   # потолок — тревога в очередь Telegram
+        self.assertEqual(len(notifier._alerts), 1)
+        self.assertIn("исчерпан", notifier._alerts[0])
+        self.assertIs(factory.breaker.on_alert.__self__, notifier)              # и выключатель шлёт туда же
+
+
     def test_timeout_and_daily_calls_settings(self) -> None:
         import os
         from unittest import mock

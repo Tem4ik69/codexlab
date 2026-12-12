@@ -31,6 +31,7 @@ REVIEWERS = ("qa", "a11y", "performance", "cro", "critic")
 FIX_OWNER = {"a11y": "colorist", "performance": "motion", "frontend": "ui_designer", "cro": "copywriter", "qa": "editor",
              "critic": "copywriter", "art_director": "ui_designer", "strategist": "copywriter", "researcher": "ux_architect",
              "producer": "copywriter", "curator": "copywriter"}
+COST_SAVE_EVERY = 10         # вызовы Claude записываются в проект по ходу работы, не только в конце
 PRODUCTION_ORDER = ("colorist", "typographer", "ui_designer", "motion", "illustrator", "ux_architect", "copywriter", "editor", "seo")
 
 DELEGATE = arr(obj(to=enum(IDS), task=STR))
@@ -74,6 +75,8 @@ class Run:
     agents: set[str] = field(default_factory=set)
     delegated: list[tuple[int, str, str, str]] = field(default_factory=list)   # (task_id, from, to, title)
     feedback: dict[str, list[str]] = field(default_factory=dict)
+    saved_calls: int = 0                  # сколько вызовов и стоимости уже записано в проект
+    saved_cost: float = 0.0
 
     @property
     def brief(self) -> dict[str, Any]:
@@ -125,6 +128,7 @@ class Studio:
             return data
         result = await run.llm.json(system=system_prompt(agent, [l["text"] for l in lessons]), prompt=prompt, schema=schema,
                                     effort=agent.effort, offline=fallback)
+        await self.save_cost(run)
         if not isinstance(result.get("message"), str):
             result["message"] = "Готово."
         shown = show(result) if show else {k: v for k, v in result.items() if k not in ("message", "delegate")}
@@ -503,19 +507,41 @@ class Studio:
 
     async def _finish(self, run: Run, html: str, avg: float, version: int) -> Project:
         await self.publish(run.project, html, version)
-        usage = getattr(run.llm, "usage", None)
         await self.store.update(run.project.id, status="done", spec=run.spec, version=version, review=round(avg, 2), error="")
-        if usage:
-            await self.store.add_cost(run.project.id, usage.calls, usage.cost_usd)
+        await self.save_cost(run, force=True)
         await self.store.use_lessons(run.project.id, sorted(run.lessons_used))
         project = await self.store.get(run.project.id)
         assert project is not None
         return project
 
+    async def save_cost(self, run: Run, force: bool = False) -> None:
+        """Дописывает в проект вызовы и стоимость с прошлой записи: раз в COST_SAVE_EVERY вызовов и в конце прохода,
+        в том числе неудачного, — чтобы расход был виден, даже если сборка упала."""
+        usage = getattr(run.llm, "usage", None)
+        if usage is None:
+            return
+        calls, cost = usage.calls - run.saved_calls, usage.cost_usd - run.saved_cost
+        if (calls >= COST_SAVE_EVERY or force) and (calls or cost):
+            await self.store.add_cost(run.project.id, calls, cost)
+            run.saved_calls, run.saved_cost = usage.calls, usage.cost_usd
+
+    async def _close(self, run: Run) -> None:
+        try:
+            await self.save_cost(run, force=True)
+        except Exception as exc:                  # не заслонять исходную ошибку сборки
+            log.warning("расход проекта %s не записан: %s", run.project.id, type(exc).__name__)
+
     # ================= сценарии =================
     async def create(self, project: Project) -> Project:
         """Новый сайт с нуля."""
         run = Run(project=project, llm=self.llm_factory(), spec=fb.full_spec(project.brief))
+        try:
+            return await self._create(run)
+        finally:
+            await self._close(run)
+
+    async def _create(self, run: Run) -> Project:
+        project = run.project
         mode = "Claude" if run.llm.online else "офлайн-режим (без нейросети)"
         await self.store.post(project.id, "брифинг", "producer", "system", f"Работаем через: {mode}.")
         await self.kickoff(run)
@@ -549,6 +575,13 @@ class Studio:
     async def revise(self, project: Project, request: str) -> Project:
         """Правки клиента: продюсер раздаёт задачи, специалисты переделывают свои части, выходит новая версия."""
         run = Run(project=project, llm=self.llm_factory(), spec=normalize(project.spec) if project.spec else fb.full_spec(project.brief))
+        try:
+            return await self._revise(run, request)
+        finally:
+            await self._close(run)
+
+    async def _revise(self, run: Run, request: str) -> Project:
+        project = run.project
         run.state.update({"concept": {"preset": run.spec["style"]["preset"]}, "palette": run.spec["palette"],
                           "fonts": run.spec["fonts"], "plan": [{"type": s["type"], "layout": s.get("layout", "bento")} for s in run.spec["sections"]]})
         await self.say(run, "producer", "брифинг", "system", f"Клиент прислал правки: «{request[:500]}»", {"request": request[:2000]})

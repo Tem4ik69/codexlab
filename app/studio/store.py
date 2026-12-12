@@ -136,14 +136,6 @@ class StudioStore(PgStore):
             conn.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = %s", (*values, project_id))
         await self._run(work)
 
-    async def calls_since(self, since: str) -> int:
-        """Вызовы Claude проектов, обновлённых с момента since (UTC). Счётчик проекта — за всю его жизнь,
-        поэтому это оценка сверху: для дневного потолка после перезапуска так безопаснее."""
-        def work(conn: Conn) -> int:
-            row = conn.execute("SELECT COALESCE(SUM(calls), 0) AS n FROM projects WHERE updated_at >= %s", (since,)).fetchone()
-            return int(row["n"]) if row else 0
-        return await self._run(work)
-
     async def add_cost(self, project_id: int, calls: int, cost: float) -> None:
         await self._run(lambda conn: conn.execute(
             "UPDATE projects SET calls = calls + %s, cost_usd = cost_usd + %s WHERE id = %s", (calls, cost, project_id)))

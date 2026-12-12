@@ -75,13 +75,6 @@ def tashkent_day(now: datetime | None = None) -> str:
     return (now or utc_clock()).astimezone(TASHKENT).strftime("%Y-%m-%d")
 
 
-def day_start_utc(now: datetime | None = None) -> str:
-    """Начало текущих суток по Ташкенту в UTC — в том же виде, в каком база хранит время (app.db.utc_now)."""
-    local = (now or utc_clock()).astimezone(TASHKENT)
-    start = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    return start.astimezone(timezone.utc).isoformat(timespec="seconds")
-
-
 def send_alert(on_alert: Callable[[str], None] | None, text: str) -> None:
     """Тревога администраторам (через Notifier.alert) и в журнал. Сбой отправки не ломает вызов агента."""
     log.warning("%s", text)
@@ -95,8 +88,8 @@ def send_alert(on_alert: Callable[[str], None] | None, text: str) -> None:
 class DailyBudget:
     """Общий на процесс дневной потолок запросов к Claude: все проекты и все пользователи вместе.
 
-    limit 0 — потолка нет (запросы только считаются). Сутки — по Ташкенту. Счётчик в памяти процесса; при
-    старте его можно поднять до числа вызовов из базы (restore). Тревога — один раз за сутки на 80 % и на 100 %.
+    limit 0 — потолка нет (запросы только считаются). Сутки — по Ташкенту. Счётчик в памяти процесса и после
+    перезапуска начинается с нуля — известная дыра до счётчика в базе. Тревога — один раз за сутки на 80 % и на 100 %.
     """
 
     THRESHOLDS = (80, 100)
@@ -119,15 +112,6 @@ class DailyBudget:
     def _crossed(self) -> list[int]:
         return [p for p in self.THRESHOLDS if self.limit and self.used * 100 >= self.limit * p]
 
-    def restore(self, used: int) -> None:
-        """Сколько запросов уже ушло сегодня (по данным базы). Пройденные пороги — без повторной тревоги."""
-        self._roll()
-        self.used = max(self.used, int(used))
-        crossed = self._crossed()
-        self._alerted.update(crossed)
-        if crossed:
-            log.warning("Claude: сегодня уже %s запросов из дневного потолка %s", self.used, self.limit)
-
     def take(self) -> bool:
         """Берёт один запрос из дневного бюджета. False — потолок достигнут, звать Claude нельзя."""
         self._roll()
@@ -147,28 +131,49 @@ class DailyBudget:
 
 
 class Breaker:
-    """Выключатель: после нескольких сбоев API подряд все проекты на время работают без нейросети —
-    запросы не уходят, чтобы не платить за заведомо неудачные. Успешный ответ сбрасывает счёт."""
+    """Выключатель: после нескольких сбоев связи или сервера подряд все проекты на время работают без нейросети —
+    запросы не уходят, чтобы не платить за заведомо неудачные. После паузы — один пробный запрос, остальные
+    ждут его результата (получают запасной ответ). Успешный ответ сбрасывает счёт."""
 
     def __init__(self, failures: int = BREAKER_FAILURES, cooldown: float = BREAKER_COOLDOWN,
                  on_alert: Callable[[str], None] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
         self.failures, self.cooldown, self.on_alert, self.clock = failures, cooldown, on_alert, clock
         self.streak = 0
-        self.until = 0.0
+        self.until = 0.0          # до какого момента пауза; 0 — выключатель замкнут
+        self.probing = False      # пробный запрос после паузы уже ушёл
+
+    @property
+    def tripped(self) -> bool:
+        return self.until > 0
 
     def blocked(self) -> bool:
-        return self.clock() < self.until
+        """Звать Claude нельзя: идёт пауза или пробный запрос ещё не вернулся."""
+        return self.tripped and (self.clock() < self.until or self.probing)
+
+    def start(self) -> None:
+        """Запрос уходит. Если пауза кончилась — это пробный запрос."""
+        if self.tripped:
+            self.probing = True
 
     def success(self) -> None:
-        self.streak = 0
+        if self.tripped:
+            log.warning("Claude снова отвечает: студия работает через нейросеть")
+        self.streak, self.until, self.probing = 0, 0.0, False
+
+    def release(self) -> None:
+        """Исход запроса ничего не говорит о связи (непредвиденный сбой): пробу можно повторить."""
+        self.probing = False
 
     def failure(self) -> None:
+        if self.tripped:          # пробный запрос не прошёл — новая пауза, без второй тревоги
+            self.until, self.probing = self.clock() + self.cooldown, False
+            return
         self.streak += 1
         if self.streak >= self.failures:
             self.streak = 0
             self.until = self.clock() + self.cooldown
             send_alert(self.on_alert, f"Студия: {self.failures} сбоя Claude подряд — {round(self.cooldown / 60)} мин "
-                                      "агенты отвечают без нейросети.")
+                                      "агенты отвечают без нейросети, потом пробный запрос.")
 
 
 class CrashAlarm:
@@ -217,7 +222,9 @@ class ClaudeLLM:
                  breaker: Breaker | None = None, crash_alarm: CrashAlarm | None = None) -> None:
         import anthropic                       # импорт здесь: без ключа сервер работает и без пакета
         self._anthropic = anthropic
-        self._timeout = anthropic.Timeout(timeout, connect=CONNECT_TIMEOUT)   # тот httpx, что использует SDK
+        import httpx2                          # httpx, на котором работает SDK anthropic 1.x: его ошибки подключения
+        self._httpx = httpx2
+        self._timeout = anthropic.Timeout(timeout, connect=CONNECT_TIMEOUT)
         self._client = client or anthropic.AsyncAnthropic(timeout=self._timeout, max_retries=0)
         self.model = model
         self.max_calls = max_calls
@@ -243,7 +250,11 @@ class ClaudeLLM:
             return False
         if self.breaker is not None and self.breaker.blocked():   # пауза после сбоев подряд
             return False
-        return self.budget is None or self.budget.take()    # общий дневной потолок
+        if self.budget is not None and not self.budget.take():    # общий дневной потолок
+            return False
+        if self.breaker is not None:
+            self.breaker.start()
+        return True
 
     def _retry_after(self, exc: Exception) -> float:
         headers = getattr(getattr(exc, "response", None), "headers", None) or {}
@@ -287,46 +298,69 @@ class ClaudeLLM:
                 fallbacks="default",
                 timeout=self._timeout,
             ), self.deadline)
-        except (errors.APITimeoutError, TimeoutError):
+        except (errors.APITimeoutError, TimeoutError) as exc:
             self.usage.timeouts += 1
-            failure = f"нет ответа за {int(self.timeout)} с"
+            stage = "подключения" if isinstance(exc.__cause__, self._httpx.ConnectTimeout) else "ответа"
+            failure, outage = f"таймаут {stage}", True
         except errors.APIStatusError as exc:
             self.usage.errors += 1
-            failure = f"ошибка {exc.status_code}"
-            if exc.status_code == 429 or exc.status_code >= 500:
+            code = exc.status_code
+            failure, outage = f"ошибка {code}", code in (401, 403, 408, 429) or code >= 500
+            if code == 429 or code >= 500:          # сервер не принял запрос — повтор не оплачивается дважды
                 retry = self._retry_after(exc)
-        except errors.APIConnectionError:
+        except errors.APIConnectionError as exc:
             self.usage.errors += 1
-            failure, retry = "нет связи", self.retry_delay
-        except Exception as exc:                            # нет ключа и прочие сбои SDK — тоже запасной ответ
+            failure, outage = "нет связи", True
+            if isinstance(exc.__cause__, self._httpx.ConnectError):   # не подключились — запрос не ушёл
+                retry = self.retry_delay
+            else:                                   # обрыв посреди ответа: запрос мог быть оплачен — не повторяем
+                failure = "обрыв связи"
+        except errors.APIError as exc:              # прочие ошибки SDK: в тексте может быть ответ модели — только тип
             self.usage.crashes += 1
-            failure = f"непредвиденный сбой {type(exc).__name__}"
+            failure, outage = f"сбой SDK {type(exc).__name__}", None
+            if self.crash_alarm is not None:
+                self.crash_alarm.report(exc)
+        except Exception as exc:                    # нет ключа и прочие сбои у нас — с трассировкой
+            self.usage.crashes += 1
+            failure, outage = f"непредвиденный сбой {type(exc).__name__}", None
             log.warning("Claude: непредвиденный сбой", exc_info=True)
             if self.crash_alarm is not None:
                 self.crash_alarm.report(exc)
         else:
             elapsed = time.monotonic() - started
             if self.breaker is not None:
-                self.breaker.success()
+                self.breaker.success()              # сервер ответил — связь есть
+            return self._read(response, elapsed, effort), None
+        if self.breaker is not None:
+            if outage:
+                self.breaker.failure()
+            elif outage is None:
+                self.breaker.release()
+            else:
+                self.breaker.success()              # 400 и подобное: сервер ответил, со связью всё в порядке
+        log.warning("Claude: %s через %.1f с (усилие %s), агент отвечает без нейросети", failure,
+                    time.monotonic() - started, effort)
+        return None, retry
+
+    def _read(self, response: Any, elapsed: float, effort: str) -> dict[str, Any] | None:
+        """Разбор ответа. Текст модели в журнал не попадает — ни в сообщения, ни в трассировку."""
+        try:
             self._count(response)
             usage = getattr(response, "usage", None)
             log.info("Claude: ответ за %.1f с (усилие %s, %s, токены %s/%s)", elapsed, effort, response.stop_reason,
                      getattr(usage, "input_tokens", "?"), getattr(usage, "output_tokens", "?"))
             if response.stop_reason in ("refusal", "max_tokens"):
                 log.warning("Claude: ответ не получен (%s)", response.stop_reason)
-                return None, None
+                return None
             text = next((b.text for b in response.content if b.type == "text"), "")
-            try:
-                data = json.loads(text)
-            except json.JSONDecodeError:
-                log.warning("Claude: ответ не разобрался как JSON")
-                return None, None
-            return (data, None) if isinstance(data, dict) else (None, None)
-        if self.breaker is not None:
-            self.breaker.failure()
-        log.warning("Claude: %s за %.1f с (усилие %s), агент отвечает без нейросети", failure,
-                    time.monotonic() - started, effort)
-        return None, retry
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            log.warning("Claude: ответ не разобрался как JSON")
+            return None
+        except Exception as exc:
+            log.warning("Claude: ответ не разобран (%s)", type(exc).__name__)
+            return None
+        return data if isinstance(data, dict) else None
 
 
 @dataclass
