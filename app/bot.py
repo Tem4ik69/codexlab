@@ -21,6 +21,7 @@ from app.brief_bot import ChatPrefs, SitePricing, build_brief_router, main_menu,
 from app.site_content import SiteContent, SiteStore
 from app.config import Config
 from app.news import NewsStore
+from app.privacy import Forgotten, PrivacyStore, valid_phone
 from app.rates import RateService
 from app.storage import Order, Storage
 from app.studio.pipeline import Studio
@@ -43,6 +44,38 @@ SORRY = {                                  # ответ человеку, есл
     "en": "Something went wrong. Please try again later.",
 }
 ORDER_NUMBER = re.compile(r"[0-9]{1,9}")   # номер заявки в командах: только цифры ASCII, в пределах integer базы
+# /forget тел +998 90 123-45-67 и /forget чат 123456789: только цифры ASCII («²» и «١» — не цифры номера)
+FORGET_PHONE = re.compile(r"(?:тел|телефон|phone|tel)\s+(\+?[0-9][0-9 ()\-]{5,30})", re.IGNORECASE)
+FORGET_CHAT = re.compile(r"(?:чат|chat)\s+(-?[1-9][0-9]{0,15})", re.IGNORECASE)   # номер чата Telegram — в пределах bigint
+FORGET_HELP = ("Как удалить данные человека:\n"
+               "/forget 12 — заявку № 12 вместе с контактами клиента\n"
+               "/forget тел +998901234567 — по телефону: заявки, заявки с сайтов клиентов, контакты в брифах проектов\n"
+               "/forget чат 123456789 — по номеру чата: подписку на новости, контакты и чат в проектах студии, "
+               "разговор с ботом")
+BACKUP_DAYS = 90             # столько живут копии базы (deploy/uzcloud/backup.sh, KEEP_DAYS); так и в политике
+
+
+def _cutoff(days: int) -> str:
+    """Время UTC days дней назад — в том же виде, что created_at в базе."""
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def forgotten_text(what: str, result: Forgotten) -> str:
+    """Ответ на /forget тел и /forget чат: что удалено, что обезличено и что осталось сделать руками."""
+    if not result.anything:
+        return f"По {what} ничего не нашлось."
+    parts = [f"{label}: {count}" for label, count in (
+        ("заявок", result.orders), ("заявок с сайтов клиентов", result.leads),
+        ("проектов студии без контактов", result.projects), ("подписок на новости", result.subscribers),
+        ("записей разговора с ботом", result.bot_rows)) if count]
+    text = f"По {what} удалено или обезличено — " + ", ".join(parts) + "."
+    if result.slugs:
+        text += ("\n\nВ уже опубликованных сайтах контакты ещё видны: " + ", ".join(f"/sites/{slug}/" for slug in result.slugs)
+                 + ". Пересоберите или снимите их.")
+    if result.building:
+        text += ("\n\nЕщё собираются: " + ", ".join(result.building) + ". Номер чата у них пока остался — "
+                 "повторите команду, когда сборка закончится.")
+    return text + f"\nИз резервных копий базы данные исчезнут сами через {BACKUP_DAYS} дней."
 
 
 def _when(created_at: str) -> str:
@@ -87,6 +120,7 @@ class Notifier:
 
     def __init__(self, cfg: Config, storage: Storage, bot: Bot | None) -> None:
         self._cfg, self._storage, self._bot = cfg, storage, bot
+        self._privacy = PrivacyStore(storage.db)
         self._wake = asyncio.Event()
         self._alerts: deque[str] = deque(maxlen=MAX_ALERTS)
         self._not_before: dict[int, float] = {}     # номер заявки → раньше этого времени не пробовать
@@ -176,14 +210,21 @@ class Notifier:
         return found
 
     async def purge_expired(self) -> int:
-        """Удаляет заявки старше срока хранения (ORDER_RETENTION_DAYS). Срок 0 — ничего не удаляет."""
+        """Удаляет заявки старше срока хранения (ORDER_RETENTION_DAYS) и заявки с сайтов клиентов старше
+        LEAD_RETENTION_DAYS. Срок 0 — эти не удаляются. Возвращает число удалённых заявок обоих видов."""
+        removed = 0
         days = self._cfg.order_retention_days
-        if days <= 0:
-            return 0
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
-        removed = await self._storage.purge_older(cutoff)
-        if removed:
-            log.info("удалено заявок старше %s дн.: %s", days, removed)
+        if days > 0:
+            orders = await self._storage.purge_older(_cutoff(days))
+            if orders:
+                log.info("удалено заявок старше %s дн.: %s", days, orders)
+            removed += orders
+        lead_days = self._cfg.lead_retention_days
+        if lead_days > 0:
+            leads = await self._privacy.purge_leads_older(_cutoff(lead_days))
+            if leads:
+                log.info("удалено заявок с сайтов клиентов старше %s дн.: %s", lead_days, leads)
+            removed += leads
         return removed
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -228,6 +269,7 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
             await message.answer(
                 "Здравствуйте! Заявки с сайта приходят в этот чат.\n\n"
                 "/last — последние пять заявок\n/resend 12 — снова переслать недоставленную заявку № 12\n/stats — воронка сайта за 7 и 30 дней\n/forget 12 — удалить заявку № 12 вместе с контактами клиента\n"
+                "/forget тел +998… или /forget чат 123 — удалить всё о человеке по телефону или номеру чата\n"
                 "/post Заголовок + текст — разослать новость подписчикам\n/subscribers — сколько подписчиков\n"
                 + studio_help
                 + "/prices — тарифы, /brief — конструктор ТЗ: так их видят клиенты"
@@ -315,11 +357,18 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
         if not is_admin(message):
             return
         arg = (command.args or "").strip()
-        if not ORDER_NUMBER.fullmatch(arg):     # isdigit() пропускал «²» и числа больше, чем помещается в базе
-            await message.answer("Напишите номер заявки: /forget 12")
+        if ORDER_NUMBER.fullmatch(arg):         # isdigit() пропускал «²» и числа больше, чем помещается в базе
+            removed = await storage.forget(int(arg))
+            await message.answer(f"Заявка № {arg} удалена." if removed else f"Заявки № {arg} нет.")
             return
-        removed = await storage.forget(int(arg))
-        await message.answer(f"Заявка № {arg} удалена." if removed else f"Заявки № {arg} нет.")
+        privacy = PrivacyStore(storage.db)
+        if (phone := FORGET_PHONE.fullmatch(arg)) and valid_phone(phone.group(1)):
+            await message.answer(forgotten_text("телефону", await privacy.forget_phone(phone.group(1))))
+            return
+        if chat := FORGET_CHAT.fullmatch(arg):
+            await message.answer(forgotten_text("номеру чата", await privacy.forget_chat(int(chat.group(1)))))
+            return
+        await message.answer("Напишите номер заявки: /forget 12\n\n" + FORGET_HELP)
 
     # Шаг разговора (конструктор ТЗ, заказ сайта) и язык с валютой — в базе: релиз не обрывает клиента на полпути
     dispatcher = Dispatcher(storage=PgStateStorage(storage.db))
