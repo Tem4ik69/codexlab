@@ -2,6 +2,7 @@
 Сеть здесь не нужна: вместо nbu.uz и cbu.uz — подменённая функция загрузки."""
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -36,9 +37,12 @@ class FakeSources:
     def __init__(self) -> None:
         self.down: set[str] = set()
         self.calls: list[str] = []
+        self.delay = 0.0          # «долгий» источник: столько секунд до ответа или ошибки
 
     async def __call__(self, url: str) -> object:
         self.calls.append(url)
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if url in self.down:
             raise aiohttp.ClientConnectionError("нет связи")
         return {NBU_URL: NBU, CBU_URL: CBU}[url]
@@ -101,6 +105,17 @@ class ServiceCase(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(self.sources.calls), calls)
         self.clock.now += MAX_AGE
         self.assertIsNone(await restarted.usd())                                     # недельный курс уже не показываем
+
+    async def test_waiting_requests_do_not_refetch_after_failure(self) -> None:
+        await self.service().usd()                                                  # курс есть, но устареет
+        self.clock.now += FRESH_FOR + 1
+        rates = self.service()
+        self.sources.calls.clear()
+        self.sources.down |= {NBU_URL, CBU_URL}
+        self.sources.delay = 0.05
+        results = await asyncio.gather(*(rates.usd() for _ in range(5)))           # пять клиентов разом, NBU «висит»
+        self.assertEqual(self.sources.calls, [NBU_URL, CBU_URL])                    # за курсом сходили один раз
+        self.assertEqual({r.usd for r in results}, {12650.43})                      # остальные — последний известный
 
     async def test_no_rate_at_all(self) -> None:
         self.sources.down |= {NBU_URL, CBU_URL}

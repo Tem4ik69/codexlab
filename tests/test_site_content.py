@@ -171,6 +171,10 @@ class LiveCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((live.source, live.data["texts"]["heroTitle"], live.data["texts"]["badge"]),
                          ("merged", "Из админки", "Новое"))
 
+        # Проверка базы, начатая в фоне последним page() при лежащей базе, должна закончиться до «подъёма»:
+        # иначе она проходит уже на живой базе, пока идёт запись ниже, и «связь восстановлена» уходит в журнал
+        # раньше assertLogs (в CI так и падало)
+        await self.site.checked()
         down = False
         await self.store.add(data=edited(GIT, texts__heroTitle="После"), base=GIT, html=None, template_sha="")
         with self.assertLogs("site.content", "INFO"):

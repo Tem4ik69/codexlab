@@ -111,7 +111,9 @@ class RateService:
         if self._clock() - self._failed_at < RETRY_AFTER:
             return self._usable()
         async with self._lock:
-            if not self._is_fresh():             # пока ждали замок, курс мог обновить соседний запрос
+            # Пока ждали замок, соседний запрос мог обновить курс — или только что не достучаться до источников:
+            # тогда ждущие не идут туда снова каждый по очереди (по 10 с на источник), а берут последний известный
+            if not self._is_fresh() and self._clock() - self._failed_at >= RETRY_AFTER:
                 fresh = await self._fetch()
                 if fresh is None:
                     self._failed_at = self._clock()

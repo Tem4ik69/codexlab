@@ -24,6 +24,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from app.bot import Notifier, build_dispatcher, order_header, stats_text
 from app.config import Config, ConfigError
+from app.health import Health
 from app.storage import Storage
 from app.web import RateLimiter, client_ip, create_app, today
 from app.site_content import SiteStore
@@ -53,6 +54,7 @@ class FakeTelegram:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.fail = False
+        self.code = 500          # чем «падает»: 500 — сбой Telegram, 400 — отказ из-за чата
         self.server: TestServer | None = None
 
     async def start(self) -> str:
@@ -65,7 +67,9 @@ class FakeTelegram:
                 fields = dict(await request.post())
             self.calls.append((method, fields))
             if self.fail:
-                return web.json_response({"ok": False, "error_code": 500, "description": "Internal Server Error"}, status=500)
+                return web.json_response({"ok": False, "error_code": self.code, "description": "Fake error"}, status=self.code)
+            if method == "answerCallbackQuery":
+                return web.json_response({"ok": True, "result": True})
             chat = {"id": int(fields.get("chat_id", 0)), "type": "private"}
             return web.json_response({"ok": True, "result": {"message_id": len(self.calls), "date": 1700000000, "chat": chat}})
         app = web.Application()
@@ -283,10 +287,10 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
         notifier = Notifier(cfg, self.storage, bot)
         await self.client.post("/api/order", json=order_body())
 
-        telegram.fail = True                                                         # Telegram недоступен
+        telegram.fail = True                                                         # Telegram недоступен (500)
         self.assertEqual(await notifier.deliver_pending(), 0)
         self.assertFalse((await self.storage.get(1)).delivered)                      # заявка не потеряна
-        self.assertEqual((await self.storage.get(1)).attempts, 1)
+        self.assertEqual((await self.storage.get(1)).attempts, 0)                    # сбой Telegram — не попытка
 
         telegram.fail = False
         telegram.calls.clear()
@@ -302,6 +306,101 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
         telegram.calls.clear()
         self.assertEqual(await notifier.deliver_pending(), 0)                        # повторно не шлём
         self.assertEqual(telegram.calls, [])
+
+    async def test_health_shows_background_tasks(self) -> None:
+        tasks = Health()
+        stop = asyncio.Event()
+        tasks.watch("orders", stop.wait())
+        client = TestClient(TestServer(create_app(self.cfg, self.storage, lambda: None, tasks=tasks)))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        self.assertEqual((await (await client.get("/api/health")).json())["tasks"], {"orders": "ok"})
+        stop.set()
+        await asyncio.sleep(0)
+        self.assertEqual((await (await client.get("/api/health")).json())["tasks"], {"orders": "down"})
+
+    async def test_telegram_outage_never_exhausts_attempts(self) -> None:
+        telegram = FakeTelegram()
+        notifier = Notifier(make_config(self.root, admin_chat_ids=(111, 222)), self.storage, await self._bot(telegram))
+        await self.client.post("/api/order", json=order_body("order-0001"))
+        await self.client.post("/api/order", json=order_body("order-0002"))
+        telegram.fail = True
+        for _ in range(40):                                                          # больше MAX_ATTEMPTS проходов
+            self.assertEqual(await notifier.deliver_pending(), 0)
+        self.assertEqual([(await self.storage.get(n)).attempts for n in (1, 2)], [0, 0])
+        self.assertEqual(len(telegram.calls), 40 * 2)                                # сбой прерывает проход: вторую не трогали
+        telegram.fail = False
+        self.assertEqual(await notifier.deliver_pending(), 2)                        # связь вернулась — дошли обе
+
+    async def test_chat_refusal_counts_and_waits_longer(self) -> None:
+        telegram = FakeTelegram()
+        notifier = Notifier(self.cfg, self.storage, await self._bot(telegram))
+        now = [1000.0]
+        notifier.clock = lambda: now[0]
+        await self.client.post("/api/order", json=order_body())
+        telegram.fail, telegram.code = True, 400                                     # чат отказал — это попытка
+        await notifier.deliver_pending()
+        self.assertEqual((await self.storage.get(1)).attempts, 1)
+        telegram.calls.clear()
+        now[0] += 30                                                                 # пауза после первой неудачи — минута
+        await notifier.deliver_pending()
+        self.assertEqual(telegram.calls, [])
+        now[0] += 31
+        await notifier.deliver_pending()
+        self.assertEqual((await self.storage.get(1)).attempts, 2)
+        now[0] += 61                                                                 # после второй — уже две минуты
+        telegram.calls.clear()
+        await notifier.deliver_pending()
+        self.assertEqual(telegram.calls, [])
+        self.assertEqual([notifier._backoff(n) for n in (1, 2, 3, 7, 30)], [60, 120, 240, 3600, 3600])
+
+    async def test_resend_returns_order_to_delivery(self) -> None:
+        telegram = FakeTelegram()
+        bot = await self._bot(telegram)
+        notifier = Notifier(self.cfg, self.storage, bot)
+        dispatcher = build_dispatcher(self.cfg, self.storage, notifier=notifier)
+        await self.client.post("/api/order", json=order_body())
+        db = await database_for(self)
+        await db.run(lambda conn: conn.execute("UPDATE orders SET attempts = 30"))  # попытки кончились
+        self.assertEqual(await notifier.deliver_pending(), 0)
+
+        def message(update_id: int, chat_id: int, text: str) -> Update:
+            return Update.model_validate({"update_id": update_id, "message": {
+                "message_id": update_id, "date": 1700000000, "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": chat_id, "is_bot": False, "first_name": "Тест"}, "text": text,
+                "entities": [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]}})
+
+        def press(update_id: int, chat_id: int, data: str) -> Update:
+            return Update.model_validate({"update_id": update_id, "callback_query": {
+                "id": str(update_id), "chat_instance": "1", "data": data,
+                "from": {"id": chat_id, "is_bot": False, "first_name": "Тест"},
+                "message": {"message_id": 1, "date": 1700000000, "chat": {"id": chat_id, "type": "private"}, "text": "…"}}})
+
+        await dispatcher.feed_update(bot, message(1, 111, "/last"))
+        self.assertIn("resend:1", telegram.calls[-1][1]["reply_markup"])            # кнопка «Переотправить № 1»
+        await dispatcher.feed_update(bot, press(2, 555, "resend:1"))                # посторонний — ничего не меняет
+        self.assertEqual((await self.storage.get(1)).attempts, 30)
+        await dispatcher.feed_update(bot, press(3, 111, "resend:1"))
+        self.assertIn("снова в очереди", telegram.calls[-1][1]["text"])
+        self.assertEqual((await self.storage.get(1)).attempts, 0)
+        self.assertEqual(await notifier.deliver_pending(), 1)
+        await dispatcher.feed_update(bot, message(4, 111, "/resend 1"))             # доставленную — не повторяем
+        self.assertIn("уже доставлена", telegram.calls[-1][1]["text"])
+        await dispatcher.feed_update(bot, message(5, 111, "/resend ²"))
+        self.assertIn("/resend 12", telegram.calls[-1][1]["text"])
+
+    async def test_bot_error_gets_a_reply(self) -> None:
+        telegram = FakeTelegram()
+        bot = await self._bot(telegram)
+        dispatcher = build_dispatcher(self.cfg, self.storage)
+        update = Update.model_validate({"update_id": 1, "message": {
+            "message_id": 1, "date": 1700000000, "chat": {"id": 111, "type": "private"},
+            "from": {"id": 111, "is_bot": False, "first_name": "Тест", "language_code": "uz"}, "text": "/last",
+            "entities": [{"type": "bot_command", "offset": 0, "length": 5}]}})
+        with mock.patch.object(Storage, "last", side_effect=RuntimeError("база недоступна")), \
+                self.assertLogs("site.bot", "ERROR"):
+            await dispatcher.feed_update(bot, update)
+        self.assertEqual(telegram.calls[-1][1]["text"], "Nimadir xato ketdi. Keyinroq urinib ko‘ring.")
 
     async def test_long_brief_goes_as_file(self) -> None:
         telegram = FakeTelegram()
@@ -338,6 +437,9 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Азиз", telegram.calls[-1][1]["text"])
         await dispatcher.feed_update(bot, update(5, 111, "/forget"))
         self.assertIn("/forget 12", telegram.calls[-1][1]["text"])
+        for wrong in ("/forget ²", "/forget 99999999999999999999", "/forget ١"):     # не цифры ASCII и не число базы
+            await dispatcher.feed_update(bot, update(7, 111, wrong))
+            self.assertIn("/forget 12", telegram.calls[-1][1]["text"], wrong)
         await dispatcher.feed_update(bot, update(6, 111, "/forget 1"))
         self.assertIn("удалена", telegram.calls[-1][1]["text"])
         self.assertIsNone(await self.storage.get(1))

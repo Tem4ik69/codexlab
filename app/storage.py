@@ -68,6 +68,12 @@ class Storage(PgStore):
             conn.execute("UPDATE orders SET delivered = %s, attempts = attempts + 1 WHERE number = %s", (int(delivered), number))
         await self._run(work)
 
+    async def retry(self, number: int) -> bool:
+        """Недоставленную заявку — снова в доставку, счётчик попыток с нуля. False — нет такой или уже доставлена."""
+        def work(conn: Conn) -> bool:
+            return conn.execute("UPDATE orders SET attempts = 0 WHERE number = %s AND delivered = 0", (number,)).rowcount > 0
+        return await self._run(work)
+
     async def last(self, limit: int = 5) -> list[Order]:
         def work(conn: Conn) -> list[Order]:
             rows = conn.execute("SELECT * FROM orders ORDER BY number DESC LIMIT %s", (limit,)).fetchall()

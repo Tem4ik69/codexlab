@@ -79,7 +79,9 @@ class Database:
     """Пул соединений с PostgreSQL. Адрес — DATABASE_URL, например postgresql://codexlab:пароль@localhost/codexlab."""
 
     def __init__(self, url: str, *, max_size: int = 10) -> None:
+        # check: соединение проверяется перед выдачей — после перезапуска PostgreSQL пул не отдаёт оборванные
         self._pool = ConnectionPool(url, min_size=1, max_size=max_size, open=False, timeout=30,
+                                    check=ConnectionPool.check_connection,
                                     kwargs={"row_factory": dict_row, "application_name": "codexlab"})
 
     async def open(self, migrate: bool = True) -> list[int]:
@@ -171,6 +173,8 @@ class Listener:
                                 handler()
             except (psycopg.Error, OSError) as exc:
                 log.warning("события других машин: нет связи с базой (%s), переподключаюсь", type(exc).__name__)
+            except Exception:                 # любая другая ошибка не должна молча останавливать приём событий
+                log.exception("события других машин: сбой, переподключаюсь")
             self.ready.clear()
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self._retry)

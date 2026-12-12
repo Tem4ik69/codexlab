@@ -26,6 +26,7 @@ class FakeTelegram:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.blocked: set[int] = set()
+        self.down = False         # Telegram «лежит»: 502 на всё
         self.server: TestServer | None = None
 
     async def start(self) -> str:
@@ -34,6 +35,8 @@ class FakeTelegram:
             method = request.match_info["method"]
             self.calls.append((method, fields))
             chat_id = int(fields.get("chat_id", 0) or 0)
+            if self.down:
+                return web.json_response({"ok": False, "error_code": 502, "description": "Bad Gateway"}, status=502)
             if chat_id in self.blocked:
                 return web.json_response({"ok": False, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}, status=403)
             if method == "answerCallbackQuery":
@@ -125,6 +128,21 @@ class NewsCase(TelegramCase):
         self.telegram.calls.clear()
         self.assertEqual(await sender.deliver_pending(), 0)                     # повторно никому не шлём
         self.assertEqual(self.telegram.calls, [])
+
+    async def test_network_failure_pauses_instead_of_failing(self) -> None:
+        for chat in (1, 2, 3):
+            await self.news.subscribe(chat)
+        news_id = await self.news.add_news("Акция", "Скидка")
+        sender = Broadcaster(self.news, self.bot, pause=0)
+        self.telegram.down = True
+        with self.assertLogs("site.news", "WARNING"):
+            self.assertEqual(await sender.deliver_pending(), 0)
+        item = await self.news.get(news_id)
+        self.assertEqual((item.status, item.sent, item.failed), ("sending", 0, 0))   # никого не пометили «не доставлено»
+        self.assertEqual(len(self.telegram.calls), 1)                                # проход прерван на первом
+        self.telegram.down = False
+        self.assertEqual(await sender.deliver_pending(), 3)                          # связь вернулась — дошло всем
+        self.assertEqual((await self.news.get(news_id)).status, "done")
 
     async def test_resume_after_restart_has_no_duplicates(self) -> None:
         for chat in (1, 2, 3):

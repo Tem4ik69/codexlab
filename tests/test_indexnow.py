@@ -140,6 +140,21 @@ class IndexNowCase(unittest.IsolatedAsyncioTestCase):
         broken = IndexNow(self.config(), endpoint="http://127.0.0.1:9/indexnow")
         self.assertFalse(await broken.submit())
 
+    async def test_failure_does_not_stop_the_task(self) -> None:
+        pinger = IndexNow(self.config(), endpoint=self.endpoint, start_delay=0.01)
+        broken = mock.AsyncMock(side_effect=[RuntimeError("база недоступна"), True])
+        with mock.patch.object(IndexNow, "submit", broken), self.assertLogs("site.indexnow", "ERROR"):
+            stop = asyncio.Event()
+            task = asyncio.create_task(pinger.run(stop))
+            pinger.wake()
+            await asyncio.sleep(0.1)
+            pinger.wake()                                           # после сбоя задача жива и ждёт следующей публикации
+            await asyncio.sleep(0.1)
+            self.assertFalse(task.done())
+            stop.set()
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(broken.await_count, 2)
+
     async def test_server_serves_key_and_publish_wakes(self) -> None:
         woken = []
         storage = Storage(await database_for(self))
