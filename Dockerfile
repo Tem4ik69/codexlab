@@ -20,6 +20,8 @@ RUN pip install -r requirements.txt
 # читает. Байт-код собран заранее — писать его при запуске некому
 COPY app ./app
 COPY site ./site
+# Шаги схемы базы (app/db.py читает их при старте)
+COPY migrations ./migrations
 RUN python -m compileall -q app \
     && useradd --system --uid 10001 --no-create-home --home-dir /app codexlab \
     && mkdir data && chown codexlab:codexlab data

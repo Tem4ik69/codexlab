@@ -60,6 +60,41 @@ class NoDatabaseCase(unittest.IsolatedAsyncioTestCase):
             self.assertLess(time.monotonic() - started, 10)
 
 
+#: Сделанные шаги схемы не правятся: в базах, где шаг уже записан, правка не выполнится, и схемы разойдутся.
+#: Новый шаг — новый файл и строка здесь.
+DONE_STEPS = {
+    "0001_init.sql": "b4b2d6ea936c2b4a83f985ff45a6855ed2edf3b1e54a1260a0d67c5362042061",
+    "0002_site_publications.sql": "80ec3a349bdb040485387f44f4a0d6a056d8a30c3fba89bfdbb4784b02c12aa4",
+    "0003_studio_sites.sql": "0aae10c2dc4283b36c795b294a8ecf9afbfcbf85a775fb61e540e82a3661e6d6",
+}
+
+
+class MigrationFilesTest(unittest.TestCase):
+    def test_done_steps_unchanged(self) -> None:
+        import hashlib
+
+        from app.db import MIGRATIONS_DIR
+
+        files = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                 for path in sorted(MIGRATIONS_DIR.glob("*.sql"))}
+        for name, digest in DONE_STEPS.items():
+            self.assertEqual(files.get(name), digest, f"{name}: сделанный шаг схемы изменился — нужен новый шаг")
+        self.assertEqual([number for number, _ in MIGRATIONS], list(range(1, len(files) + 1)))
+
+    def test_bad_names_and_gaps_refused(self) -> None:
+        from app.db import load_migrations
+
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "0001_init.sql").write_text("SELECT 1;")
+            Path(folder, "0003_skip.sql").write_text("SELECT 3;")
+            with self.assertRaisesRegex(RuntimeError, "не подряд"):
+                load_migrations(Path(folder))
+            Path(folder, "0003_skip.sql").unlink()
+            Path(folder, "2_Bad name.sql").write_text("SELECT 2;")
+            with self.assertRaisesRegex(RuntimeError, "имя"):
+                load_migrations(Path(folder))
+
+
 class SchemaCase(unittest.IsolatedAsyncioTestCase):
     async def test_migrations_run_once(self) -> None:
         db = await database_for(self)
