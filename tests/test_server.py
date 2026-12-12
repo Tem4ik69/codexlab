@@ -649,7 +649,7 @@ class AdminLoginThrottleCase(unittest.IsolatedAsyncioTestCase):
 
         async def fake_sleep(seconds: float) -> None:          # задержку запоминаем, но не ждём
             self.sleeps.append(seconds)
-        sleep = mock.patch("app.web.asyncio.sleep", fake_sleep)
+        sleep = mock.patch("app.web._auth_sleep", fake_sleep)
         sleep.start()
         self.addCleanup(sleep.stop)
         self.alerts: list[str] = []
@@ -696,7 +696,7 @@ class AdminLoginThrottleCase(unittest.IsolatedAsyncioTestCase):
 
         async def held_sleep(seconds: float) -> None:          # ответы «висят», пока не отпустим
             await release.wait()
-        with mock.patch("app.web.asyncio.sleep", held_sleep), mock.patch("app.web.AUTH_MAX_WAITING", 3):
+        with mock.patch("app.web._auth_sleep", held_sleep), mock.patch("app.web.AUTH_MAX_WAITING", 3):
             waiting = [asyncio.ensure_future(self.publish("не-тот-пароль", f"8.8.{n}.1")) for n in range(3)]
             for _ in range(50):                                 # дождаться, пока все трое встанут в ожидание
                 await asyncio.sleep(0.01)

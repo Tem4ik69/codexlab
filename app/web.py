@@ -40,6 +40,7 @@ AUTH_DELAY_STEP = 0.5
 AUTH_DELAY_MAX = 3.0
 AUTH_MAX_WAITING = 20
 AUTH_TOTAL_CAP = 10_000            # сколько неверных паролей за час помним со всех адресов: память не растёт без конца
+_auth_sleep = asyncio.sleep           # задержка неверного ответа; своё имя — чтобы проверки подменяли только её
 MAX_TEXT_CHARS = 20_000
 BRAND_FILE = re.compile(r"[a-z0-9-]{1,40}\.(png|svg|ico)")    # файлы site/brand, которые сервер отдаёт как есть
 # Файлы подтверждения прав на сайт в корне сайта: Google Search Console, Яндекс Вебмастер, Bing и ключ IndexNow
@@ -372,7 +373,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         if delay > 0:
             auth_waiting[0] += 1
             try:
-                await asyncio.sleep(delay)
+                await _auth_sleep(delay)
             finally:
                 auth_waiting[0] -= 1
         return _json_error(401, "Неверный пароль.")
