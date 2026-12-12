@@ -57,8 +57,11 @@ services:
       ROLE: web
       HOST: 127.0.0.1
       PORT: "8080"
-      # База — на машине админки, по частной сети
-      DATABASE_URL: postgresql://codexlab:${POSTGRES_PASSWORD:?пароль базы}@${ADMIN_IP}:5432/codexlab
+      # База — на машине админки, по частной сети, под ролью codexlab_web:
+      # только то, что нужно посетителям (migrations/0004_web_role.sql)
+      # Только шифрованным соединением (sslmode=require): пароль роли и заявки
+      # не идут по сети открытым текстом
+      DATABASE_URL: postgresql://codexlab_web:${WEB_DB_PASSWORD:?пароль роли сайта}@${ADMIN_IP}:5432/codexlab?sslmode=require
       TRUST_PROXY: "1"
       TRUSTED_PROXIES: ""
     volumes:

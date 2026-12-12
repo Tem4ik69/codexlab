@@ -24,9 +24,12 @@
 # Машина админки до запуска базы сверяет версию PostgreSQL образа с
 # версией данных на диске: другая основная версия подняла бы пустую базу.
 #
-# Пароль базы создаётся на машине админки при первой выкладке
-# (env/db.env) и уходит только на машину сайта — его переносит кнопка
-# релиза, не показывая в журнале.
+# Пароли базы создаются на машине админки при первой выкладке (env/db.env):
+# владельца базы (POSTGRES_PASSWORD) — остаётся только на ней; роли
+# машины сайта codexlab_web (WEB_DB_PASSWORD, права — migrations/0004) —
+# машина админки задаёт его роли и кладёт в env/web-db.env, оттуда его
+# переносит на машину сайта кнопка релиза (в её env/db.env), не показывая
+# в журнале.
 #
 # Машина админки ещё ставит в расписание копии базы (backup.sh).
 set -euo pipefail
@@ -87,7 +90,7 @@ if [ "$MY_IP" != "$want" ]; then
     exit 1
 fi
 
-# ── Пароль базы ────────────────────────────────────────────────────
+# ── Пароли базы ────────────────────────────────────────────────────
 if [ ! -s "$ENV_DIR/db.env" ]; then
     if [ "$ROLE" = web ]; then
         echo "ОШИБКА: нет $ENV_DIR/db.env — его переносит кнопка релиза с машины админки." >&2
@@ -97,9 +100,21 @@ if [ ! -s "$ENV_DIR/db.env" ]; then
     printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$ENV_DIR/db.env"
     echo "── Пароль базы создан ($ENV_DIR/db.env)"
 fi
+if [ "$ROLE" = admin ] && ! grep -q '^WEB_DB_PASSWORD=.' "$ENV_DIR/db.env"; then
+    # Машины, выложенные до роли codexlab_web: пароль роли — дописать
+    printf 'WEB_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" >> "$ENV_DIR/db.env"
+    echo "── Пароль роли машины сайта создан ($ENV_DIR/db.env)"
+fi
+POSTGRES_PASSWORD=""
+WEB_DB_PASSWORD=""
 # shellcheck disable=SC1091
 . "$ENV_DIR/db.env"
-: "${POSTGRES_PASSWORD:?нет пароля в db.env}"
+if [ "$ROLE" = admin ]; then
+    : "${POSTGRES_PASSWORD:?нет пароля владельца базы в db.env}" "${WEB_DB_PASSWORD:?нет пароля роли сайта в db.env}"
+elif [ -z "$WEB_DB_PASSWORD" ]; then
+    echo "ОШИБКА: в $ENV_DIR/db.env нет WEB_DB_PASSWORD — его переносит кнопка релиза с машины админки (env/web-db.env)." >&2
+    exit 1
+fi
 
 if [ "$ROLE" = web ] && ! timeout 5 bash -c "exec 3<>/dev/tcp/$ADMIN_IP/5432" 2>/dev/null; then
     echo "ОШИБКА: база на машине админки ($ADMIN_IP:5432) не отвечает — сначала выкладывается машина админки." >&2
@@ -136,7 +151,13 @@ write_env() {
         echo "ADMIN_IP=$ADMIN_IP"
         echo "SITE_HOSTS=$hosts"
         echo "ROBOTS_HEADER=$robots"
-        echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+        # Машине сайта — только пароль своей роли: пароль владельца базы
+        # остаётся на машине админки
+        if [ "$ROLE" = admin ]; then
+            echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+        else
+            echo "WEB_DB_PASSWORD=$WEB_DB_PASSWORD"
+        fi
     } > "$ENV_DIR/compose.env.new"
     mv "$ENV_DIR/compose.env.new" "$ENV_DIR/compose.env"
 }
@@ -204,6 +225,17 @@ if [ "$ROLE" = admin ]; then
         echo "ОШИБКА: данные базы на диске — PostgreSQL $found, а образ — $pg_major. Новая версия подняла бы пустую базу: сначала перенос данных (pg_upgrade или копия и восстановление), README рядом." >&2
         exit 1
     fi
+fi
+
+# ── Сертификат базы (машина админки) ───────────────────────────────
+# Машина сайта ходит в базу только шифрованным соединением
+# (sslmode=require). Сертификат свой, на 10 лет; создаётся один раз
+if [ "$ROLE" = admin ] && [ ! -s "$APP_HOME/pg-ssl/server.key" ]; then
+    mkdir -p "$APP_HOME/pg-ssl"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=codexlab-db" \
+        -keyout "$APP_HOME/pg-ssl/server.key.new" -out "$APP_HOME/pg-ssl/server.crt" 2> /dev/null
+    mv "$APP_HOME/pg-ssl/server.key.new" "$APP_HOME/pg-ssl/server.key"
+    echo "── Сертификат базы создан ($APP_HOME/pg-ssl)"
 fi
 
 # ── Caddyfile (машина сайта) ───────────────────────────────────────
@@ -286,6 +318,21 @@ if [ "$ROLE" = web ]; then
         echo "ОШИБКА: Caddy не принял новый Caddyfile — на диске и в работе прежний." >&2
         exit 1
     fi
+fi
+
+# ── Роль машины сайта (машина админки) ─────────────────────────────
+# Схема уже обновлена (админка здорова), роль codexlab_web есть
+# (migrations/0004): вход и пароль — из db.env. SQL — через stdin: в
+# списке процессов пароля не видно. Пароль для машины сайта — в
+# web-db.env, его переносит кнопка релиза
+if [ "$ROLE" = admin ]; then
+    if ! printf "ALTER ROLE codexlab_web LOGIN PASSWORD '%s';\n" "$WEB_DB_PASSWORD" \
+        | "${COMPOSE[@]}" exec -T db psql -q -v ON_ERROR_STOP=1 -U codexlab -d codexlab > /dev/null; then
+        echo "ОШИБКА: пароль роли машины сайта (codexlab_web) не задан — машина сайта не войдёт в базу." >&2
+        exit 1
+    fi
+    printf 'WEB_DB_PASSWORD=%s\n' "$WEB_DB_PASSWORD" > "$ENV_DIR/web-db.env.new"
+    mv "$ENV_DIR/web-db.env.new" "$ENV_DIR/web-db.env"
 fi
 
 # ── Удачная выкладка: /opt/codexlab/deploy — на эту версию ─────────

@@ -405,9 +405,10 @@ jobs:
       - name: Сайт
         run: |
           set -euo pipefail
-          # Пароль базы — только с машины админки на машину сайта, мимо журнала.
-          # Через временный файл: оборванная передача не оставит пустой db.env
-          ssh admin 'cat /opt/codexlab/env/db.env' \
+          # Пароль роли машины сайта (codexlab_web) — с машины админки на машину
+          # сайта, мимо журнала; пароль владельца базы туда не уходит. Через
+          # временный файл: оборванная передача не оставит пустой db.env
+          ssh admin 'cat /opt/codexlab/env/web-db.env' \
             | ssh web 'set -e; umask 077; cat > /opt/codexlab/env/db.env.new
                 test -s /opt/codexlab/env/db.env.new
                 mv /opt/codexlab/env/db.env.new /opt/codexlab/env/db.env'
