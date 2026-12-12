@@ -185,6 +185,11 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
 )
 
 _MIGRATE_LOCK = 724_201_101          # номер блокировки: два сервера не меняют схему одновременно
+# Шаг схемы ждёт чужую блокировку таблицы не дольше этого: иначе ALTER встаёт
+# в очередь за долгим запросом, а за ALTER — все запросы сайта к таблице
+MIGRATE_LOCK_TIMEOUT = "5s"
+MIGRATE_ATTEMPTS = 5                 # столько попыток, между ними — пауза
+MIGRATE_RETRY_PAUSE = 3.0            # секунд
 
 
 def utc_now() -> str:
@@ -193,6 +198,9 @@ def utc_now() -> str:
 
 def _migrate(conn: Conn) -> list[int]:
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATE_LOCK,))
+    # После своей блокировки (вторая машина ждёт её сколько нужно): дальше
+    # каждая блокировка таблицы — не дольше MIGRATE_LOCK_TIMEOUT, до конца транзакции
+    conn.execute(f"SET LOCAL lock_timeout = '{MIGRATE_LOCK_TIMEOUT}'")
     conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations ("
                  "version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
     done = {row["version"] for row in conn.execute("SELECT version FROM schema_migrations")}
@@ -251,7 +259,18 @@ class Database:
         await asyncio.to_thread(self._pool.close)
 
     async def migrate(self) -> list[int]:
-        return await self.run(_migrate)
+        """Доводит схему до последней версии. Таблицу держит долгий запрос — шаг откатывается
+        (lock_timeout) и повторяется через паузу, до MIGRATE_ATTEMPTS раз; не вышло — ошибка."""
+        for attempt in range(1, MIGRATE_ATTEMPTS + 1):
+            try:
+                return await self.run(_migrate)
+            except psycopg.errors.LockNotAvailable:
+                if attempt == MIGRATE_ATTEMPTS:
+                    raise
+                log.warning("схема базы: таблица занята дольше %s, попытка %s из %s — повтор через %s с",
+                            MIGRATE_LOCK_TIMEOUT, attempt, MIGRATE_ATTEMPTS, MIGRATE_RETRY_PAUSE)
+                await asyncio.sleep(MIGRATE_RETRY_PAUSE)
+        raise AssertionError("недостижимо")
 
     async def run(self, work: Callable[[Conn], T]) -> T:
         """Выполняет work(conn) одной транзакцией в отдельном потоке."""
