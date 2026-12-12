@@ -129,6 +129,12 @@ done_ok() {
 
 umask 077
 mkdir -p "$WORK"
+# Журнал копий (cron дописывает в backup.log) — не больше мегабайта:
+# больше — в backup.log.1, прежний .1 удаляется. Этот запуск дописывает уже
+# в переименованный файл, следующий начнёт новый
+if [ -f "$WORK/backup.log" ] && [ "$(stat -c %s "$WORK/backup.log")" -gt 1048576 ]; then
+    mv -f "$WORK/backup.log" "$WORK/backup.log.1"
+fi
 
 case "$what" in
     db)
@@ -141,6 +147,14 @@ case "$what" in
 
         if [ -z "$("${compose[@]}" ps --status running -q db 2>/dev/null)" ]; then
             fail "база не запущена (docker compose ps: служба db) — копия не снята"
+        fi
+        # Место на диске: копия (сжатая) и её шифрованный файл — не больше
+        # размера базы вдвоём; не хватит — pg_dump оборвётся на полпути и
+        # заполнит диск, на котором и сама база
+        need=$(( $(live "select pg_database_size('codexlab')") * 2 / 1024 + 262144 ))
+        free=$(df --output=avail -k "$WORK" | tail -n 1)
+        if [ "$free" -lt "$need" ]; then
+            fail "мало места на диске: свободно $((free / 1024)) МБ, для копии нужно $((need / 1024)) МБ — копия не снята"
         fi
         "${compose[@]}" exec -T db pg_dump -U codexlab --format=custom --compress=9 codexlab > "$plain"
         size=$(stat -c %s "$plain")
@@ -235,8 +249,10 @@ case "$what" in
         fi
         steps=$(restored "select coalesce(max(version), 0) from schema_migrations")
         # Главные таблицы: в копии не меньше 90% строк боевой (за ночь база
-        # почти только растёт; меньше — копия старая или обрезанная). Пустая
-        # боевая таблица (сайт только открылся) — сверять нечего
+        # почти только растёт; меньше — копия старая или обрезанная). Пустые
+        # обе (сайт только открылся) — сверять нечего. Боевая пустая, а в
+        # копии строки есть — боевую базу подменили пустой (другая версия
+        # PostgreSQL подняла новую базу, удалили данные): это авария
         shares=""
         for table in orders subscribers projects site_publications; do
             got=$(restored "select count(*) from $table")
@@ -244,6 +260,8 @@ case "$what" in
             share=100
             if [ "$now" -gt 0 ]; then
                 share=$(( got * 100 / now ))
+            elif [ "$got" -gt 0 ]; then
+                fail "в боевой базе таблица $table пуста, а в копии $name в ней $got строк — боевую базу подменили или стёрли" "проверки восстановления"
             fi
             if [ "$share" -lt 90 ]; then
                 fail "в копии $name в таблице $table $share% строк боевой базы — копия старая или неполная" "проверки восстановления"

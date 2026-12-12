@@ -40,6 +40,26 @@ class GuardTest(unittest.TestCase):
             self.assertTrue(test_url().endswith("/codexlab_test"))
 
 
+class NoDatabaseCase(unittest.IsolatedAsyncioTestCase):
+    async def test_fails_fast_with_hint_when_database_is_down(self) -> None:
+        """Базы нет — сразу понятная ошибка с командой docker run, а не 30 секунд ожидания у каждой проверки."""
+        import pgdb
+
+        saved = pgdb._reachable
+        self.addCleanup(setattr, pgdb, "_reachable", saved)
+        pgdb._reachable = None
+        url = "postgresql://codexlab:codexlab@127.0.0.1:1/codexlab_test"     # порт 1 — там никто не слушает
+        with mock.patch.dict(os.environ, {"TEST_DATABASE_URL": url}):
+            started = time.monotonic()
+            for _ in range(2):                                                # вторая — без новой попытки
+                with self.assertRaises(RuntimeError) as caught:
+                    await pgdb.fresh_database()
+                self.assertIn("docker run", str(caught.exception))
+                self.assertIn("127.0.0.1:1/codexlab_test", str(caught.exception))
+                self.assertNotIn("codexlab:codexlab@", str(caught.exception))   # пароль в текст не попадает
+            self.assertLess(time.monotonic() - started, 10)
+
+
 class SchemaCase(unittest.IsolatedAsyncioTestCase):
     async def test_migrations_run_once(self) -> None:
         db = await database_for(self)
@@ -49,6 +69,50 @@ class SchemaCase(unittest.IsolatedAsyncioTestCase):
         versions = await db.run(lambda conn: [row["version"] for row in conn.execute(
             "SELECT version FROM schema_migrations ORDER BY version")])
         self.assertEqual(versions, [version for version, _ in MIGRATIONS])
+
+    async def test_busy_table_retries_and_then_gives_up(self) -> None:
+        """Шаг схемы ждёт чужую блокировку таблицы не дольше lock_timeout, откатывается и повторяется:
+        отпустили — шаг сделан; держат все попытки — ошибка, схема не тронута."""
+        import psycopg
+
+        import app.db as dbmod
+
+        db = await database_for(self)
+        step = (999, "ALTER TABLE orders ADD COLUMN lock_check integer")
+        settings = {"MIGRATIONS": (*MIGRATIONS, step), "MIGRATE_LOCK_TIMEOUT": "200ms",
+                    "MIGRATE_ATTEMPTS": 3, "MIGRATE_RETRY_PAUSE": 0.3}
+
+        async def cleanup() -> None:
+            def work(conn) -> None:
+                conn.execute("ALTER TABLE orders DROP COLUMN IF EXISTS lock_check")
+                conn.execute("DELETE FROM schema_migrations WHERE version = 999")
+            await db.run(work)
+        self.addAsyncCleanup(cleanup)
+
+        def holder(seconds: float) -> None:
+            """Другая машина: долгий запрос держит таблицу orders."""
+            with psycopg.connect(test_url(), autocommit=False) as conn:
+                conn.execute("LOCK TABLE orders IN ACCESS SHARE MODE")
+                time.sleep(seconds)
+
+        async def migrate_while_held(seconds: float):
+            thread = asyncio.create_task(asyncio.to_thread(holder, seconds))
+            await asyncio.sleep(0.2)                        # блокировка взята
+            with mock.patch.multiple(dbmod, **settings):
+                try:
+                    return await db.migrate()
+                finally:
+                    await thread
+
+        # Держат все три попытки — LockNotAvailable, шаг не записан
+        with self.assertRaises(psycopg.errors.LockNotAvailable):
+            await migrate_while_held(3.0)
+        done = await db.run(lambda conn: conn.execute(
+            "SELECT count(*) AS n FROM schema_migrations WHERE version = 999").fetchone())
+        self.assertEqual(done["n"], 0)
+
+        # Отпустили после первой попытки — шаг сделан со второй
+        self.assertEqual(await migrate_while_held(0.5), [999])
 
     async def test_time_columns_compare_bytewise(self) -> None:
         db = await database_for(self)

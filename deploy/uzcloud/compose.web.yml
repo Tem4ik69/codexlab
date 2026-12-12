@@ -3,8 +3,8 @@
 # при старте ждёт, пока её обновит машина админки (до 2 минут).
 #
 # Выкладывает кнопка релиза (release.sh web). Посмотреть на машине:
-#   cd /opt/codexlab/deploy && docker compose -p codexlab -f compose.web.yml \
-#       --env-file ../env/compose.env ps
+#   docker compose -p codexlab -f /opt/codexlab/deploy/compose.web.yml \
+#       --env-file /opt/codexlab/env/compose.env ps
 #
 # Сеть — машины (network_mode: host): снаружи открыты только 80 и 443 (ufw),
 # сайт слушает 127.0.0.1:8080 и видит Caddy как 127.0.0.1.
@@ -31,11 +31,20 @@ services:
       ROBOTS_HEADER: ${ROBOTS_HEADER:--X-Robots-Tag}
     volumes:
       # Папка, а не файл: релиз заменяет Caddyfile, и Caddy видит новый
-      # (release.sh перечитывает его без обрыва соединений)
-      - ./caddy:/etc/caddy:ro
+      # (release.sh перечитывает его без обрыва соединений). Не каталог
+      # версии, а постоянная папка: туда release.sh кладёт только проверенный
+      # Caddyfile, прежний — рядом (Caddyfile.prev)
+      - ${CODEXLAB_HOME:-/opt/codexlab}/caddy:/etc/caddy:ro
       # Сертификаты: без тома Caddy выпускал бы их при каждом перезапуске
       - caddy_data:/data
       - caddy_config:/config
+    # Здоров — отвечает служебный адрес Caddy (только 127.0.0.1): релиз
+    # ждёт его вместе с сайтом
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     logging: *logging
 
   web:

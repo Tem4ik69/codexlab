@@ -15,17 +15,25 @@
 #
 # Что делает:
 # - обновления: всё сейчас и дальше автоматически (исправления
-#   безопасности, без перезагрузки); часовой пояс — Ташкент;
+#   безопасности); новое ядро — перезагрузкой ночью (машина админки — в
+#   04:20, сайта — в 04:40, между копией базы и её проверкой); docker.io
+#   закреплён (apt-mark hold): его обновление перезапустило бы сайт днём,
+#   Docker обновляется вручную; часовой пояс — Ташкент;
 # - Docker и docker compose из пакетов Ubuntu, журналы контейнеров с
 #   ротацией — иначе однажды они съедят диск;
 # - файрвол ufw. Контейнеры работают в сети машины (network_mode: host),
 #   портов Docker не публикует, поэтому ufw закрывает и их;
-# - SSH только по ключу, fail2ban банит перебор;
-# - пользователь deploy (без пароля, ключ — тот же, которым вошли): под
-#   ним кнопка релиза выкладывает сайт;
+# - SSH только по ключу, fail2ban банит перебор; root по SSH не входит,
+#   если подготовка идёт от пользователя образа через sudo (иначе —
+#   только по ключу: закрыть root, войдя им же, — потерять машину);
+#   машина админки пускает SSH только с машины сайта (кнопка релиза
+#   ходит туда через неё);
+# - пользователь deploy (без пароля, ключи — ровно те, которыми вошли,
+#   прежние стираются): под ним кнопка релиза выкладывает сайт;
 # - каталог /opt/codexlab (настройки — env/, права 700);
 # - подкачка 2 ГБ: у машин по 2 ГБ памяти;
-# - машине админки — gpg и cron для резервных копий базы (backup.sh).
+# - cron — присмотр за машиной (watch.sh); машине админки — ещё gpg для
+#   резервных копий базы (backup.sh).
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -52,7 +60,8 @@ case "$ROLE" in
 esac
 echo "── Роль машины: $ROLE"
 
-extra_packages=()
+# cron — обеим: присмотр за машиной (watch.sh); машине админки ещё gpg для копий базы
+extra_packages=(cron)
 if [ "$ROLE" = admin ]; then
     extra_packages=(gnupg cron)
 fi
@@ -70,6 +79,21 @@ APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 CONF
+
+# Новое ядро и библиотеки работают только после перезагрузки: ночью, когда
+# заявок почти нет. Машина админки — раньше: сайт после своей перезагрузки
+# находит базу уже поднятой
+reboot_time=04:40
+if [ "$ROLE" = admin ]; then
+    reboot_time=04:20
+fi
+cat > /etc/apt/apt.conf.d/52codexlab-reboot <<CONF
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "$reboot_time";
+CONF
+# Docker не обновляется сам: обновление перезапускает все контейнеры
+apt-mark hold docker.io > /dev/null
 
 echo "── Docker: ротация журналов контейнеров"
 mkdir -p /etc/docker
@@ -112,13 +136,14 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
 fi
 install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
 if [ -s "$source_home/.ssh/authorized_keys" ]; then
-    touch /home/deploy/.ssh/authorized_keys
-    # Дописать только новые строки: повторный запуск не плодит дубли
-    sort -u "$source_home/.ssh/authorized_keys" /home/deploy/.ssh/authorized_keys \
-        -o /home/deploy/.ssh/authorized_keys
+    # Целиком, а не дописать: ключ, убранный у того, кем входят (ушёл
+    # человек, сменили ключ кнопки релиза), уходит и у deploy
+    install -m 600 -o deploy -g deploy "$source_home/.ssh/authorized_keys" \
+        /home/deploy/.ssh/authorized_keys.new
+    mv /home/deploy/.ssh/authorized_keys.new /home/deploy/.ssh/authorized_keys
+else
+    echo "ВНИМАНИЕ: у $source_home нет ключей SSH — ключи deploy не тронуты." >&2
 fi
-chown deploy:deploy /home/deploy/.ssh/authorized_keys 2>/dev/null || true
-chmod 600 /home/deploy/.ssh/authorized_keys 2>/dev/null || true
 
 echo "── Каталог $APP_HOME"
 install -d -m 755 -o deploy -g deploy "$APP_HOME" "$APP_HOME/deploy"
@@ -132,10 +157,18 @@ if [ "$ROLE" = admin ]; then
 fi
 
 echo "── SSH: только по ключу"
-cat > /etc/ssh/sshd_config.d/10-codexlab.conf <<'CONF'
+# root закрывается, только если вошли не им (пользователь образа и sudo):
+# иначе следующая подготовка машины не смогла бы войти вовсе
+root_login=prohibit-password
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    root_login=no
+else
+    echo "ВНИМАНИЕ: подготовка идёт от root — вход root по ключу остаётся. Закрыть: подготовить машину пользователем образа с sudo (переменная PROD_BOOTSTRAP_USER)." >&2
+fi
+cat > /etc/ssh/sshd_config.d/10-codexlab.conf <<CONF
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-PermitRootLogin prohibit-password
+PermitRootLogin $root_login
 CONF
 # Ubuntu 24.04 запускает sshd по сокету (ssh.socket): каталога /run/sshd
 # может не быть, и без него `sshd -t` отказывается проверять настройки
@@ -151,18 +184,36 @@ echo "── fail2ban"
 systemctl enable --now fail2ban
 
 echo "── Файрвол"
-ufw allow OpenSSH >/dev/null
 case "$ROLE" in
     web)
+        ufw allow OpenSSH >/dev/null
         ufw allow 80/tcp >/dev/null
         ufw allow 443/tcp >/dev/null
         ufw allow 443/udp >/dev/null
         ;;
     admin)
         # База и сайт админки — только машине сайта: её сайту (база) и её
-        # Caddy (адреса админки)
+        # Caddy (адреса админки). SSH — тоже только с неё: кнопка релиза
+        # ходит сюда через машину сайта (ProxyJump)
         ufw allow from "$WEB_IP" to any port 5432 proto tcp >/dev/null
         ufw allow from "$WEB_IP" to any port 8080 proto tcp >/dev/null
+        ufw allow from "$WEB_IP" to any port 22 proto tcp >/dev/null
+        # Правила прежних адресов машины сайта (её пересоздали) — прочь:
+        # иначе новый хозяин старого адреса ходил бы в базу. Вывод — в
+        # переменную: grep -q в конвейере под pipefail даёт ложный сбой
+        added=$(ufw show added 2>/dev/null || true)
+        while read -r ip port; do
+            if [ -n "$ip" ] && [ "$ip" != "$WEB_IP" ]; then
+                ufw delete allow from "$ip" to any port "$port" proto tcp >/dev/null
+                echo "Убрано правило прежнего адреса: $port с $ip"
+            fi
+        done < <(sed -nE 's/^ufw allow from ([0-9.]+) to any port (5432|8080|22) proto tcp$/\1 \2/p' <<< "$added")
+        # Общее «SSH всем» прежних версий — прочь, после правила для машины сайта
+        if grep -qE "^ufw allow (OpenSSH|22/tcp|22)$" <<< "$added"; then
+            ufw delete allow OpenSSH >/dev/null 2>&1 || true
+            ufw delete allow 22/tcp >/dev/null 2>&1 || true
+            ufw delete allow 22 >/dev/null 2>&1 || true
+        fi
         ;;
 esac
 ufw default deny incoming >/dev/null

@@ -28,16 +28,25 @@
 | Файл | Что |
 | --- | --- |
 | `bootstrap.sh` | подготовка чистой машины: Docker, файрвол, SSH по ключу, пользователь `deploy` |
-| `release.sh` | выкладка версии на машину: запуск, ожидание здоровья, откат к прежней версии |
+| `release.sh` | выкладка версии на машину: проверка Caddyfile и версии PostgreSQL, запуск, ожидание здоровья, откат к прежней версии (образ и файлы выкладки) |
 | `backup.sh` | копии базы в хранилище (ночью) и проверка восстановления (утром) |
+| `watch.sh` | присмотр за машиной раз в 5 минут: сайт или админка, Caddy, бот, база, диск — итог в Healthchecks |
 | `compose.web.yml` | машина сайта: Caddy и сайт `ROLE=web` |
 | `compose.admin.yml` | машина админки: PostgreSQL и сайт `ROLE=admin` |
 | образы | PostgreSQL, Caddy и rclone — точная версия и digest, через зеркало `mirror.gcr.io`: Docker Hub режет скачивания без входа (429), плавающий тег привёз бы не ту версию. PostgreSQL один и тот же в `compose.admin.yml`, `backup.sh` и проверках — сверяет `tests/test_deploy.py` |
 | `caddy/Caddyfile` | какие адреса Caddy передаёт на машину админки; список сверяет проверка `tests/test_roles.py` |
 | `../../.github/workflows/release.yml` | кнопка релиза: Actions → release → Run workflow |
 
-На машинах всё лежит в `/opt/codexlab`: `deploy/` — эти файлы (их привозит кнопка релиза), `env/` — настройки
-и пароли (права 700), `pg/` — база, `backup/` — три последние ночные копии и журнал копий.
+На машинах всё лежит в `/opt/codexlab`:
+
+| Папка | Что |
+| --- | --- |
+| `releases/<версия>/` | эти файлы — у каждой версии свои (их привозит кнопка релиза); остаются версии, чьи образы на машине (для отката), и `before-…` — папка `deploy` до первой выкладки с каталогами версий |
+| `deploy` | ссылка на каталог работающей версии; переключается только после удачной выкладки, по ней ходит расписание копий |
+| `caddy/` | машина сайта: `Caddyfile` в работе (только проверенный `caddy validate`) и `Caddyfile.prev` — прежний |
+| `env/` | настройки и пароли (права 700) |
+| `pg/` | база (`pg/<основная версия PostgreSQL>/docker`) |
+| `backup/` | три последние ночные копии и журнал копий (`backup.log`, больше мегабайта — в `backup.log.1`) |
 
 Сеть у контейнеров — сеть машины (`network_mode: host`): порты закрывает `ufw`. Опубликованные порты Docker
 обошли бы `ufw`, поэтому их нет.
@@ -45,7 +54,7 @@
 | Машина | Открыто (`ufw`) |
 | --- | --- |
 | codexlab-web | 80, 443 — всем; 22 — для выкладки |
-| codexlab-admin | 5432 и 8080 — только с частного адреса машины сайта; 22 — из частной сети |
+| codexlab-admin | 5432, 8080 и 22 — только с частного адреса машины сайта (кнопка релиза ходит сюда через неё); правила прежнего адреса машины сайта подготовка удаляет |
 
 ## Первый запуск
 
@@ -68,6 +77,7 @@ Object Storage — бакет `codexlab`.
 | секрет | `BACKUP_PASSPHRASE` | пароль шифрования копий, не короче 20 знаков; **сохранить отдельно** — без него копию не открыть |
 | секрет | `ANTHROPIC_API_KEY` | ключ Claude для студии — пока не нужен |
 | секрет | `HC_PING_DB`, `HC_PING_CHECK` | адреса сигналов Healthchecks.io, тег `codexlab`: `codexlab-db-backup` — ночная копия базы (период 1 день, запас 2 ч; 03:40) и `codexlab-restore-check` — проверка восстановления (период 1 день, запас 3 ч; 05:10). Slug не задавать: адрес — свой код проверки. Адрес — секрет: по нему любой отметит копию снятой |
+| секрет | `HC_PING_WEB`, `HC_PING_ADMIN` | адреса сигналов присмотра (`watch.sh`), тег `codexlab`: `codexlab-web` и `codexlab-admin`, период 5 минут, запас 10 минут. Не пришёл сигнал — машина выключена или зависла; пришёл `/fail` — в тексте причина |
 | переменная | `RELEASE_ACTORS` | логины GitHub через запятую, кто жмёт релиз: Тимур и Нозим. Остальным кнопка откажет, даже с правом записи |
 | переменная | `RELEASE_BRANCH` | из какой ветки выкладывать: `uzcloud` до переезда, `main` после (по умолчанию `main`) |
 | переменная | `PROD_HOST` | публичный адрес сети (машина сайта) |
@@ -76,7 +86,7 @@ Object Storage — бакет `codexlab`.
 | переменная | `PROD_KNOWN_HOSTS` | ключи машин — две строки, подскажет первый запуск в сводке |
 | переменная | `S3_ENDPOINT` | адрес хранилища, например `https://s3.uzcstorage.uz`; `S3_BUCKET` — если бакет не `codexlab` |
 | переменная | `ADMIN_CHAT_IDS`, `ADMIN_USER_IDS` | чаты и люди для заявок в Telegram (как в `.env.example`) |
-| переменная | `PROD_BOOTSTRAP_USER` | пользователь образа для подготовки, если не `root` (тогда через `sudo`) |
+| переменная | `PROD_BOOTSTRAP_USER` | пользователь образа для подготовки, если не `root` (тогда через `sudo`). С ним подготовка закрывает вход `root` по SSH; от `root` — оставляет вход по ключу (иначе следующая подготовка не войдёт) |
 
 Необязательные переменные — как в `.env.example`: `ORDER_RETENTION_DAYS`, `STUDIO_*`,
 `GOOGLE_SITE_VERIFICATION`, `YANDEX_VERIFICATION`, `BING_SITE_VERIFICATION`. Пустое — значение по умолчанию.
@@ -90,17 +100,26 @@ Actions → release → Run workflow, ветка — та, что выклады
 Выкладывается последний коммит ветки, и только если на нём прошли автотесты. Жать могут только логины из
 `RELEASE_ACTORS`, и только из ветки `RELEASE_BRANCH`.
 
-1. Образ собирается в GitHub и загружается на обе машины; файлы выкладки и настройки из секретов — туда же.
+1. Образ собирается в GitHub и загружается на обе машины; файлы выкладки — в `releases/<версия>`, настройки
+   из секретов — туда же.
 2. Копия базы в хранилище с меткой `release`. Не снялась — релиз останавливается, ничего не тронуто.
-3. **Машина админки**: база, схема, админка, копии в расписании.
-4. **Машина сайта**: пароль базы переносится с машины админки (мимо журнала), сайт, Caddy перечитывает
-   `Caddyfile`.
+3. **Машина админки**: версия PostgreSQL образа сверяется с данными на диске (другая основная версия —
+   релиз останавливается: она подняла бы пустую базу), база, схема, админка, копии в расписании.
+4. **Машина сайта**: пароль базы переносится с машины админки (мимо журнала); новый `Caddyfile` проверяется
+   (`caddy validate`) — не проходит, релиз останавливается, сайт не тронут; сайт и Caddy, Caddy перечитывает
+   `Caddyfile`. Не принял — на диске и в работе остаётся прежний.
 5. Проверка снаружи: страницы, роль `web`, адрес админки доходит до машины админки, на репетиции —
    заголовок `X-Robots-Tag: noindex` (поисковики не берут второй адрес).
 6. Запись в Environments → production: следующий релиз покажет в сводке, какие PR вошли.
 
-Не поднялась новая версия на машине — `release.sh` возвращает прежнюю, релиз красный. Машина админки
-упала — машину сайта релиз уже не трогает.
+Не поднялась новая версия на машине — `release.sh` возвращает прежнюю вместе с её файлами выкладки (compose и
+`Caddyfile`), релиз красный. Машина админки упала — машину сайта релиз уже не трогает. `Caddyfile` проверяет
+и CI (`tests.yml`, тем же образом Caddy) — битый файл до кнопки релиза не доходит.
+
+**Новая основная версия PostgreSQL** (18 → 19): образ держит данные в `pg/<версия>/docker`, и новая версия
+подняла бы пустую базу рядом со старой. Поэтому `release.sh` такой релиз останавливает. Переход — отдельной
+работой: копия (`backup.sh db`), новая версия в `compose.admin.yml`, `backup.sh` и `tests.yml`, восстановление
+из копии в новую базу (раздел «Восстановление»), сверка числа строк.
 
 Порядок — всегда сначала машина админки: она меняет схему базы, а машина сайта ещё минуту-другую работает на
 прежнем коде. Поэтому шаг схемы (`MIGRATIONS` в `app/db.py`) только добавляет — таблицы, столбцы со значением
@@ -128,18 +147,46 @@ cron не сработал — тревогу поднимает сам Healthch
 ```bash
 cd /opt/codexlab/backup
 gpg --decrypt codexlab-ГГГГ-ММ-ДД.dump.gpg > codexlab.dump          # спросит BACKUP_PASSPHRASE
-C="docker compose -p codexlab -f ../deploy/compose.admin.yml --env-file ../env/compose.env"
+C="docker compose -p codexlab -f /opt/codexlab/deploy/compose.admin.yml --env-file /opt/codexlab/env/compose.env"
 $C exec -T db createdb -U codexlab restore_check                      # сначала — в пустую базу, посмотреть
-$C exec -T db pg_restore -U codexlab --no-owner -d restore_check < codexlab.dump
-# Вернуть в боевую — только при аварии: --clean заменяет всё, что в базе сейчас
+$C exec -T db pg_restore -U codexlab --no-owner --exit-on-error -d restore_check < codexlab.dump
+```
+
+Вернуть в боевую — только при аварии: `--clean` заменяет всё, что в базе сейчас. Сначала остановить всех,
+кто пишет в базу — сайт на машине сайта и админку, — иначе заявка, пришедшая посреди восстановления,
+пропадёт или помешает ему. Восстановление — одной транзакцией: ошибка на середине откатывает всё, и база
+остаётся прежней, а не наполовину пустой.
+
+```bash
+# машина сайта (ssh deploy@<машина сайта>): сайт — стоп, Caddy пусть отвечает ошибкой
+docker compose -p codexlab -f /opt/codexlab/deploy/compose.web.yml --env-file /opt/codexlab/env/compose.env stop web
+# машина админки
 $C stop admin
-$C exec -T db pg_restore -U codexlab --no-owner --clean --if-exists -d codexlab < codexlab.dump
+$C exec -T db pg_restore -U codexlab --no-owner --clean --if-exists \
+    --single-transaction --exit-on-error -d codexlab < codexlab.dump
 $C start admin
+# машина сайта
+docker compose -p codexlab -f /opt/codexlab/deploy/compose.web.yml --env-file /opt/codexlab/env/compose.env start web
 rm codexlab.dump
 ```
 
 Копии старше трёх ночей — из хранилища (ключи — секреты `S3_*`): `aws --endpoint-url $S3_ENDPOINT s3 cp
 s3://codexlab/codexlab/db/<файл> .`
+
+## Присмотр за машинами
+
+`watch.sh` раз в 5 минут на каждой машине (cron пользователя `deploy`, ставит `release.sh`); итог — в
+`/opt/codexlab/watch.log` и сигналом в Healthchecks (`HC_PING_WEB`, `HC_PING_ADMIN`, адрес — в
+`env/watch.env`, кладёт кнопка релиза). Тревога — в Healthchecks: сигнал `/fail` с причиной или сигнала нет.
+
+| Машина | Что проверяет |
+| --- | --- |
+| сайта | сайт отвечает на `/api/health` ролью `web`; Caddy жив; машина админки отвечает по частной сети |
+| админки | админка отвечает ролью `admin`; бот включён, если задан `BOT_TOKEN`; база принимает соединения |
+| обе | диск, где `/opt/codexlab`, заполнен не больше чем на 80 % |
+
+Снаружи, из интернета, сайт проверяет кнопка релиза после каждой выкладки; постоянную внешнюю проверку
+(`https://codexlab.uz/api/health`) — UptimeRobot или аналог, по решению Тимура.
 
 ## Переезд домена
 
@@ -159,11 +206,13 @@ s3://codexlab/codexlab/db/<файл> .`
 ## Команды на машине
 
 ```bash
-cd /opt/codexlab/deploy
-docker compose -p codexlab -f compose.admin.yml --env-file ../env/compose.env ps          # что запущено
-docker compose -p codexlab -f compose.admin.yml --env-file ../env/compose.env logs -f admin
-docker compose -p codexlab -f compose.admin.yml --env-file ../env/compose.env exec admin python -m app.site_versions
-tail /opt/codexlab/backup/backup.log                                                     # копии
+# deploy — ссылка на каталог версии: пути — полные, «../env» от неё ведёт не туда
+C="docker compose -p codexlab -f /opt/codexlab/deploy/compose.admin.yml --env-file /opt/codexlab/env/compose.env"
+$C ps                                                    # что запущено
+$C logs -f admin
+$C exec admin python -m app.site_versions
+tail /opt/codexlab/backup/backup.log                     # копии
+ls -l /opt/codexlab/deploy /opt/codexlab/releases        # какая версия работает, какие есть для отката
 ```
 
 На машине сайта — то же с `compose.web.yml` (службы `web` и `caddy`).
