@@ -89,7 +89,8 @@ async def serve(cfg: Config, db: Database) -> None:
     studio: Studio | None = None
     if cfg.studio_enabled:
         studio_store = StudioStore(db)
-        llm = LLMFactory(model=cfg.studio_model, max_calls=cfg.studio_max_calls, enabled=cfg.claude_enabled)
+        llm = LLMFactory(model=cfg.studio_model, max_calls=cfg.studio_max_calls, enabled=cfg.claude_enabled,
+                         timeout=cfg.claude_timeout, daily_calls=cfg.claude_daily_calls, on_alert=notifier.alert)
         studio = Studio(studio_store, llm, debate_rounds=cfg.debate_rounds, trusted_chats=cfg.admin_users)
         worker = StudioWorker(studio, studio_store, bot, cfg.public_url, cfg.studio_concurrency)
         studio_ctx = StudioContext(store=studio_store, studio=studio, news=news,
