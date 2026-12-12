@@ -339,10 +339,17 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/sites/..%2F..%2Fstudio.sqlite3/")).status, 404)
 
         lead = "/api/sites/nur-beauty/lead"
-        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "12"})).status, 400)
-        self.assertEqual((await self.client.post(lead, json={"name": "Бот", "phone": "+998901234567", "website": "spam"})).status, 200)
-        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998 90 765 43 21", "message": "Запись"})).status, 200)
-        self.assertEqual((await self.client.post("/api/sites/nope/lead", json={"name": "Аня", "phone": "+998901234567"})).status, 404)
+        origin = str(self.client.make_url("")).rstrip("/")
+        page = {"Origin": origin, "Referer": f"{origin}/sites/nur-beauty/"}           # форма шлёт со страницы сайта
+        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998901234567"})).status, 403)
+        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "12"}, headers=page)).status, 400)
+        self.assertEqual((await self.client.post(lead, json={"name": "Бот", "phone": "+998901234567", "website": "spam"},
+                                                 headers=page)).status, 200)
+        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998 90 765 43 21", "message": "Запись"},
+                                                 headers=page)).status, 200)
+        nope = {"Origin": origin, "Referer": f"{origin}/sites/nope/"}
+        self.assertEqual((await self.client.post("/api/sites/nope/lead", json={"name": "Аня", "phone": "+998901234567"},
+                                                 headers=nope)).status, 404)
         leads = await self.store.pending_leads()
         self.assertEqual(leads, [])                                                       # проект из веб-панели: chat_id = 0
         rows = await self.store._run(lambda c: c.execute("SELECT name FROM leads").fetchall())

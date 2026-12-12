@@ -1750,6 +1750,7 @@ html[data-page="brief"] #brief{padding-top:64px}
     <noscript><p class="lead">Для конструктора нужен JavaScript. Включите его в браузере или напишите нам напрямую.</p></noscript>
     <div class="brief-grid">
       <form class="panel" id="form" novalidate autocomplete="on">
+        <div class="sr" inert aria-hidden="true"><input name="hp_extra" tabindex="-1" autocomplete="off"></div>
         <ol class="prog" id="prog" aria-label="Шаги конструктора"></ol>
         <p class="prog-label" id="progLabel"></p>
         <div class="ai-bar" aria-hidden="true"><span class="orb"></span><span>CODEX AI</span><span class="wave" aria-hidden="true"><i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i><i style="--i:3"></i><i style="--i:4"></i><i style="--i:5"></i></span></div>
@@ -2238,7 +2239,7 @@ const UZ = {
   'Заявка на сайт: {x}': 'Sayt uchun ariza: {x}',
   'ТЗ скопировано. Вставьте его в открывшееся письмо и отправьте.': 'TZ nusxalandi. Uni ochilgan xatga qo‘yib, yuboring.',
   'Не удалось скопировать ТЗ. Скачайте его файлом и прикрепите к письму.': 'TZni nusxalab bo‘lmadi. Uni fayl qilib yuklab oling va xatga biriktiring.',
-  'Слишком много заявок подряд. Попробуйте через несколько минут.': 'Ketma-ket juda ko‘p ariza yuborildi. Bir necha daqiqadan so‘ng urinib ko‘ring.',
+  'Приём временно перегружен. Попробуйте позже или напишите нам.': 'Arizalar qabuli vaqtincha band. Keyinroq urinib ko‘ring yoki bizga yozing.',
   'Заявка отправлена. Ответим {t}.': 'Ariza yuborildi. {t} javob beramiz.',
   'Заявка не отправилась. Скачайте ТЗ и пришлите его нам напрямую.': 'Ariza yuborilmadi. TZni yuklab oling va bizga to‘g‘ridan-to‘g‘ri yuboring.',
 
@@ -2782,7 +2783,7 @@ const EN = {
   'Заявка на сайт: {x}': 'Website request: {x}',
   'ТЗ скопировано. Вставьте его в открывшееся письмо и отправьте.': 'Brief copied. Paste it into the email that opened and send it.',
   'Не удалось скопировать ТЗ. Скачайте его файлом и прикрепите к письму.': 'Couldn’t copy the brief. Download it as a file and attach it to the email.',
-  'Слишком много заявок подряд. Попробуйте через несколько минут.': 'Too many requests in a row. Please try again in a few minutes.',
+  'Приём временно перегружен. Попробуйте позже или напишите нам.': 'We’re temporarily overloaded. Please try again later or contact us.',
   'Заявка отправлена. Ответим {t}.': 'Request sent. We’ll reply {t}.',
   'Заявка не отправилась. Скачайте ТЗ и пришлите его нам напрямую.': 'The request didn’t go through. Download the brief and send it to us directly.',
 
@@ -4458,6 +4459,7 @@ ${PG('brief', `<section class="brief" id="brief">
     <noscript><p class="lead">Для конструктора нужен JavaScript. Включите его в браузере или напишите нам напрямую.</p></noscript>
     <div class="brief-grid">
       <form class="panel" id="form" novalidate autocomplete="on">
+        <div class="sr" inert aria-hidden="true"><input name="hp_extra" tabindex="-1" autocomplete="off"></div>
         <ol class="prog" id="prog" aria-label="Шаги конструктора"></ol>
         <p class="prog-label" id="progLabel"></p>
         <div class="ai-bar" aria-hidden="true"><span class="orb"></span><span>${AI_NAME}</span>${WAVE}</div>
@@ -4953,9 +4955,9 @@ async function sendOrder(button) {
   try {
     const response = await fetch(orderUrl(), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: S.oid, brief: { ...S, step: undefined, consent: undefined, oid: undefined, sentNo: undefined }, text: docText(buildDoc(S)), estimate: estimate(S), sentAt: new Date().toISOString() })
+      body: JSON.stringify({ id: S.oid, brief: { ...S, step: undefined, consent: undefined, oid: undefined, sentNo: undefined }, text: docText(buildDoc(S)), estimate: estimate(S), sentAt: new Date().toISOString(), website: form && form.elements.hp_extra ? form.elements.hp_extra.value : '' })
     });
-    if (response.status === 429) { toast(tr('Слишком много заявок подряд. Попробуйте через несколько минут.')); return; }
+    if (response.status === 429) { toast(tr('Приём временно перегружен. Попробуйте позже или напишите нам.')); return; }
     if (!response.ok) throw new Error('HTTP ' + response.status);
     let number = '';
     try { const info = await response.json(); number = info && info.number ? String(info.number) : ''; } catch (e) { number = ''; }
