@@ -9,11 +9,19 @@ from __future__ import annotations
 import os
 import unittest
 
+import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from app.db import Conn, Database
 
 DEFAULT_URL = "postgresql://codexlab:codexlab@localhost:5432/codexlab_test"
+
+#: Одна команда — тестовая база в Docker, та же версия, что на машине админки (README, «Проверки для разработчика»)
+DOCKER_HINT = ("docker run -d --name codexlab-test-db -p 5432:5432 -e POSTGRES_USER=codexlab "
+               "-e POSTGRES_PASSWORD=codexlab -e POSTGRES_DB=codexlab_test mirror.gcr.io/library/postgres:18.7")
+
+# Итог проверки связи с базой — один на весь прогон: без базы каждая проверка ждала бы пул 30 секунд
+_reachable: str | None = None
 
 
 def test_url() -> str:
@@ -32,8 +40,28 @@ def _empty_tables(conn: Conn) -> None:
         conn.execute("TRUNCATE " + ", ".join(f'"{name}"' for name in tables) + " RESTART IDENTITY CASCADE")
 
 
+def _require_reachable(url: str) -> None:
+    """База отвечает — дальше; нет — сразу понятная ошибка (и у следующих проверок — та же, без ожидания)."""
+    global _reachable
+    if _reachable is None:
+        try:
+            psycopg.connect(url, connect_timeout=3).close()
+            _reachable = ""
+        except psycopg.OperationalError as error:
+            parts = conninfo_to_dict(url)
+            where = f"{parts.get('host', 'localhost')}:{parts.get('port', 5432)}/{parts.get('dbname', '')}"
+            first = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
+            reason = first.rsplit(": ", 1)[-1]          # «Connection refused» — без длинного начала
+            _reachable = (f"Тестовая база PostgreSQL {where} не отвечает ({reason}). Поднимите её одной командой:\n"
+                          f"  {DOCKER_HINT}\n"
+                          "или задайте адрес в TEST_DATABASE_URL (README, «Проверки для разработчика»).")
+    if _reachable:
+        raise RuntimeError(_reachable)
+
+
 async def fresh_database() -> Database:
     """Открытая база с последней схемой и пустыми таблицами. После проверки — await db.close()."""
+    _require_reachable(test_url())
     db = Database(test_url(), max_size=4)
     await db.open()
     await db.run(_empty_tables)

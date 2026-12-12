@@ -480,7 +480,15 @@ sudo -u codexlab venv/bin/python -m app.site_versions --reset        # убра�
 
 ## Проверки для разработчика
 
-Проверки идут на настоящем PostgreSQL. Один раз заведите тестовую базу:
+Проверки идут на настоящем PostgreSQL. Проще всего — одной командой в Docker, той же версией, что на машине
+админки:
+
+```bash
+docker run -d --name codexlab-test-db -p 5432:5432 -e POSTGRES_USER=codexlab \
+  -e POSTGRES_PASSWORD=codexlab -e POSTGRES_DB=codexlab_test mirror.gcr.io/library/postgres:18.7
+```
+
+(дальше — `docker start codexlab-test-db`). Или в своём PostgreSQL:
 
 ```bash
 sudo -u postgres psql -c "CREATE ROLE codexlab LOGIN PASSWORD 'codexlab'"
@@ -494,6 +502,7 @@ venv/bin/python -m unittest discover -s tests -v
 ```
 
 Адрес тестовой базы — `TEST_DATABASE_URL`, по умолчанию `postgresql://codexlab:codexlab@localhost:5432/codexlab_test`.
+База не отвечает — проверки с базой сразу падают с подсказкой (команда выше), а не ждут по 30 секунд каждая.
 Каждая проверка очищает таблицы, поэтому в имени тестовой базы обязательно слово `test`: на другой базе проверки не
 запустятся. В GitHub проверки идут сами на каждый push и PR (`.github/workflows/tests.yml`).
 
