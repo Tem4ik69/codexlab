@@ -128,6 +128,71 @@ class RoutesCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((health["ok"], health["role"]), (True, role))
 
 
+WEB_ROLE_PASSWORD = "web-role-test-only"       # только для тестовой базы
+
+
+@needs_database
+class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
+    """Машина сайта под ролью codexlab_web (migrations/0004): всё, что нужно посетителям, работает;
+    имена и телефоны из заявок, подписчики, удаление и правка — недоступны."""
+
+    async def asyncSetUp(self) -> None:
+        from psycopg.conninfo import make_conninfo
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "site").mkdir()
+        (root / "site" / "index.html").write_text(PAGE, encoding="utf-8")
+        owner = await database_for(self)
+        # Вход роли — как release.sh admin: пароль задаёт машина админки
+        await owner.run(lambda conn: conn.execute(f"ALTER ROLE codexlab_web LOGIN PASSWORD '{WEB_ROLE_PASSWORD}'"))
+        studio = StudioStore(owner)
+        project = await studio.create_project({"business": "Пекарня"}, "bakery", chat_id=7)
+        await studio.save_site(project.id, 1, "<!doctype html><title>Пекарня</title>")
+        await studio.update(project.id, version=1, status="done")
+        self.token = project.token
+        await NewsStore(owner).add_news("Новость", "Текст новости")
+
+        self.web_db = Database(make_conninfo(test_url(), user="codexlab_web", password=WEB_ROLE_PASSWORD), max_size=2)
+        await self.web_db.open(migrate=False)
+        self.addAsyncCleanup(self.web_db.close)
+        cfg = Config(bot_token="", admin_chat_ids=(111,), admin_password=PASSWORD, host="127.0.0.1", port=0,
+                     site_dir=root / "site", data_dir=root / "data", trust_proxy=False, role="web")
+        context = StudioContext(store=StudioStore(self.web_db), studio=SimpleNamespace(), news=NewsStore(self.web_db),
+                                wake_worker=lambda: None, wake_news=lambda: None, claude=False)
+        self.client = TestClient(TestServer(create_app(cfg, Storage(self.web_db), lambda: None, studio=context)))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def test_visitor_paths_work(self) -> None:
+        self.assertEqual(await self.web_db.schema_version(), MIGRATIONS[-1][0])   # ждёт схему — видит её
+        order = {"id": "order-web-1", "brief": {"type": "landing", "name": "Азиз", "phone": "+998 90 123 45 67", "tg": ""},
+                 "text": "ТЕХНИЧЕСКОЕ ЗАДАНИЕ\n1. Цель", "estimate": {"lo": 3, "hi": 9, "wl": 1, "wh": 2}}
+        calls = [("GET", "/", None), ("GET", "/prices", None), ("GET", "/sitemap.xml", None), ("GET", "/api/health", None),
+                 ("GET", "/api/news", None), ("GET", "/sites/bakery/", None), ("GET", f"/studio/p/{self.token}", None),
+                 ("GET", f"/api/studio/p/{self.token}/feed", None), ("POST", "/api/event", {"name": "visit"}),
+                 ("POST", "/api/event", {"name": "visit"}), ("POST", "/api/order", order), ("POST", "/api/order", order),
+                 ("POST", "/api/sites/bakery/lead", {"name": "Аня", "phone": "+998901234567", "message": "Торт"})]
+        for method, path, body in calls:
+            with self.subTest(method=method, path=path):
+                response = await self.client.request(method, path, json=body)
+                self.assertEqual(response.status, 200, await response.text())
+        numbers = [(await (await self.client.post("/api/order", json=order)).json())["number"] for _ in range(2)]
+        self.assertEqual(numbers[0], numbers[1])                                   # повтор — тот же номер
+
+    async def test_private_data_is_out_of_reach(self) -> None:
+        import psycopg
+
+        for sql in ("SELECT name, phone FROM orders", "SELECT * FROM orders", "DELETE FROM orders",
+                    "UPDATE orders SET delivered = 1", "SELECT * FROM subscribers", "SELECT name, phone FROM leads",
+                    "UPDATE projects SET status = 'failed'", "DELETE FROM site_publications", "SELECT * FROM lessons",
+                    "TRUNCATE events", "CREATE TABLE intruder (x int)", "ALTER ROLE codexlab_web SUPERUSER"):
+            with self.subTest(sql=sql):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    await self.web_db.run(lambda conn, sql=sql: conn.execute(sql))
+
+
 @needs_database
 class EventsCase(unittest.IsolatedAsyncioTestCase):
     async def test_listener_wakes_handlers(self) -> None:
