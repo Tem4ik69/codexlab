@@ -56,6 +56,12 @@ async def run(cfg: Config) -> None:
         await db.close()
 
 
+def studio_llm(cfg: Config, alert: Callable[[str], None]) -> LLMFactory:
+    """Claude для агентов: таймаут, общий дневной потолок и тревоги администраторам (alert — Notifier.alert)."""
+    return LLMFactory(model=cfg.studio_model, max_calls=cfg.studio_max_calls, enabled=cfg.claude_enabled,
+                      timeout=cfg.claude_timeout, daily_calls=cfg.claude_daily_calls, on_alert=alert)
+
+
 async def serve(cfg: Config, db: Database) -> None:
     # Фоновое — бот, доставка заявок, рассылки, студия, IndexNow — работает в ролях all и admin. Роль web только
     # отвечает посетителям, а о новой заявке или правке сайта клиента сообщает машине админки через базу (NOTIFY).
@@ -89,7 +95,7 @@ async def serve(cfg: Config, db: Database) -> None:
     studio: Studio | None = None
     if cfg.studio_enabled:
         studio_store = StudioStore(db)
-        llm = LLMFactory(model=cfg.studio_model, max_calls=cfg.studio_max_calls, enabled=cfg.claude_enabled)
+        llm = studio_llm(cfg, notifier.alert)
         studio = Studio(studio_store, llm, debate_rounds=cfg.debate_rounds, trusted_chats=cfg.admin_users)
         worker = StudioWorker(studio, studio_store, bot, cfg.public_url, cfg.studio_concurrency)
         studio_ctx = StudioContext(store=studio_store, studio=studio, news=news,

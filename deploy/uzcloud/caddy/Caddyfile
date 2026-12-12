@@ -20,6 +20,9 @@
 
 	# Публикация сайта из админки, совет агентов, проекты студии
 	@admin path /api/publish /council /council/* /api/council/* /api/studio/projects /api/studio/projects/*
+	# Новая админка (ТЗ 12.12, этап 3): страница /admin и её API — только с машины админки. Пока её нет,
+	# там 404; машина сайта эти адреса не отдаёт никогда, даже если код по ошибке их заведёт
+	@admin_panel path /admin /admin/* /api/admin/*
 	# Новость в рассылку; читает новости (GET) сайт
 	@admin_news {
 		method POST
@@ -29,6 +32,9 @@
 		reverse_proxy {$ADMIN_UPSTREAM}
 	}
 	handle @admin_news {
+		reverse_proxy {$ADMIN_UPSTREAM}
+	}
+	handle @admin_panel {
 		reverse_proxy {$ADMIN_UPSTREAM}
 	}
 	handle {

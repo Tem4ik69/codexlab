@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import random
 import re
 import time
 from collections import deque
@@ -45,6 +46,7 @@ AUTH_MIN_PASSWORD = 16             # короче — предупреждени
 AUTH_TOTAL_CAP = 10_000            # сколько неверных паролей за час помним со всех адресов: память не растёт без конца
 _auth_sleep = asyncio.sleep           # задержка неверного ответа; своё имя — чтобы проверки подменяли только её
 MAX_TEXT_CHARS = 20_000
+READ_TIMEOUT = 15.0        # секунд на тело заявки: медленная отправка не держит место в лимитах дольше
 BRAND_FILE = re.compile(r"[a-z0-9-]{1,40}\.(png|svg|ico)")    # файлы site/brand, которые сервер отдаёт как есть
 # Файлы подтверждения прав на сайт в корне сайта: Google Search Console, Яндекс Вебмастер, Bing и ключ IndexNow
 VERIFY_FILE = r"(?:google[0-9a-f]{16}\.html|yandex_[0-9a-f]{16}\.html|BingSiteAuth\.xml|[0-9a-f]{32}\.txt)"
@@ -52,6 +54,9 @@ VERIFY_TYPES = {".html": "text/html", ".xml": "application/xml", ".txt": "text/p
 PROJECTS = {"landing": "Лендинг", "corp": "Сайт компании", "shop": "Интернет-магазин",
             "app": "Веб-сервис с кабинетом", "bot": "Telegram-бот"}
 CLIENT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+ORDER_PER_IP = 5           # заявок за 10 минут с одного адреса (попадания в ловушку тоже)
+ORDER_HARD = 600           # новых заявок в час со всех адресов: дальше приём закрывается, пока поток не спадёт
+ORDER_TRAP = "website"     # скрытое поле формы: человек его не видит и не заполняет, бот заполняет
 # Шаги воронки. «order» сайт прислать не может: его считает сам сервер, когда заявка сохранена.
 SITE_EVENTS = ("visit", "brief_start", "brief_done")
 TASHKENT = timezone(timedelta(hours=5))
@@ -144,14 +149,28 @@ class RateLimiter:
     def count(self, key: str) -> int:
         return self._live(key)
 
-    def hit(self, key: str) -> None:
+    def hit(self, key: str) -> float:
+        stamp = self._clock()
         self._live(key)
-        self._hits.setdefault(key, deque()).append(self._clock())
+        self._hits.setdefault(key, deque()).append(stamp)
         # Уборка ключей с истёкшими событиями — когда словарь вырос вдвое с прошлой уборки: в среднем O(1) на событие.
         if len(self._hits) >= self._sweep_at:
             for stale in list(self._hits):
                 self._live(stale)
             self._sweep_at = max(self.SWEEP_FROM, 2 * len(self._hits))
+        return stamp
+
+    def undo(self, key: str, stamp: float) -> None:
+        """Вернуть место, занятое hit() (stamp — её ответ): запрос, ради которого его заняли, отклонён.
+        Снимается именно эта отметка; если она уже ушла из окна — ничего: чужие отметки не трогаем."""
+        hits = self._hits.get(key)
+        if hits:
+            try:
+                hits.remove(stamp)
+            except ValueError:
+                pass
+            if not hits:
+                del self._hits[key]
 
 
 async def _read_limited(request: web.Request, limit: int) -> bytes | None:
@@ -234,6 +253,14 @@ def _auth_key(rate_key: str) -> str:
     return rate_key
 
 
+def _network(key: str) -> str:
+    """Сеть адреса для журнала: IPv4 — /24, IPv6 — /64 (ключ лимита уже такой). Полный адрес в журнал не пишем."""
+    try:
+        return str(ipaddress.ip_network(f"{key}/24", strict=False)) if "/" not in key else key
+    except ValueError:
+        return "?"
+
+
 def _estimate_text(estimate: object) -> str:
     """«3–9 млн сум, 1–2 нед.» из чисел, которые прислал сайт. Чужие строки сюда не попадают."""
     if not isinstance(estimate, dict):
@@ -250,11 +277,20 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
                bot_enabled: bool = False, studio: StudioContext | None = None,
                rates: RateService | None = None, on_site_changed: Callable[[], None] = lambda: None,
                on_admin_action: Callable[[str], None] = lambda text: None,
-               site: SiteContent | None = None, tasks: Health | None = None) -> web.Application:
+               site: SiteContent | None = None, tasks: Health | None = None,
+               order_per_ip: int = ORDER_PER_IP, order_hard: int = ORDER_HARD,
+               read_timeout: float = READ_TIMEOUT) -> web.Application:
     # Страница сайта: вёрстка из site/index.html, тексты и цены — последняя публикация из админки в базе.
     site = site or SiteContent(cfg.index_file, SiteStore(storage.db))
-    order_limit = RateLimiter(limit=5, window=600)        # 5 заявок за 10 минут с одного адреса
-    order_total = RateLimiter(limit=120, window=3600)     # и не больше 120 в час со всех адресов
+    order_limit = RateLimiter(limit=order_per_ip, window=600)  # с одного адреса за 10 минут (и попаданий в ловушку)
+    # Со всех адресов считаются только новые заявки, прошедшие проверки: ловушка, дубли и отказы общий счётчик не тратят.
+    # Потолок высокий: он защищает базу и чат от бота со сменой адресов, но не даёт дёшево выключить приём настоящих
+    # заявок. Бот с десятками адресов может набрать и его — без капчи это остаётся. О наплыве ниже потолка заявки
+    # приходят в чат сводкой (Notifier в app/bot.py), а не по одной.
+    order_total = RateLimiter(limit=order_hard, window=3600)
+    order_closed_alert = RateLimiter(limit=1, window=3600)  # о закрытом приёме — одно сообщение в час
+    trap_log = RateLimiter(limit=1, window=600)            # о ловушке — в журнал не чаще раза в 10 минут
+    trapped = {"count": 0, "last_number": 0, "loaded": False}
     auth_fails = RateLimiter(limit=5, window=900)         # 5 неверных паролей за 15 минут с адреса (IPv6 — с сети /48)
     auth_crowded = RateLimiter(limit=2, window=3600)      # а во время подбора со многих адресов — 2 в час
     auth_total = RateLimiter(limit=30, window=3600)       # 30 в час со всех адресов — тревога, задержка и строже лимит
@@ -413,49 +449,92 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
                 auth_waiting[0] -= 1
         return _json_error(401, "Неверный пароль.")
 
+    async def fake_number() -> int:
+        """Номер для ответа ловушке: правдоподобный (чуть больше последнего настоящего), но не номер настоящей заявки.
+        Последний номер берётся из базы один раз, дальше — из ответов на настоящие заявки."""
+        if not trapped["loaded"]:
+            try:
+                trapped["last_number"] = max(trapped["last_number"], await storage.max_number())
+                trapped["loaded"] = True
+            except Exception:                     # база недоступна — ловушке хватит и примерного номера
+                log.warning("ловушка: не удалось узнать последний номер заявки", exc_info=True)
+        return trapped["last_number"] + random.randint(1, 3)
+
     async def order(request: web.Request) -> web.Response:
         ip = client_ip(request, cfg.trust_proxy, cfg.trusted_proxies)
-        if order_limit.blocked(ip) or order_total.blocked("all"):
+        # Места в лимитах занимаются сразу, до первого await: иначе одновременные запросы с придержанным телом
+        # прошли бы проверку все разом. Отклонённый запрос место возвращает (undo).
+        if order_limit.blocked(ip):
             return _json_error(429, "Слишком много заявок. Попробуйте позже.")
-        if (request.content_length or 0) > MAX_ORDER_BYTES:
-            return _json_error(413, "Заявка слишком большая.")
-        raw = await _read_limited(request, MAX_ORDER_BYTES)
-        if raw is None:
-            return _json_error(413, "Заявка слишком большая.")
+        ip_stamp = order_limit.hit(ip)
+        if order_total.blocked("all"):
+            order_limit.undo(ip, ip_stamp)
+            if not order_closed_alert.blocked("all"):
+                order_closed_alert.hit("all")
+                log.warning("приём заявок закрыт: %s новых заявок за час", order_total.count("all"))
+                on_admin_action(f"🚨 Приём заявок с сайта закрыт: {order_total.limit} новых заявок за час.\n"
+                                "Похоже на бота. Откроется, когда поток спадёт. Клиенты видят просьбу попробовать позже или написать вам.")
+            return _json_error(429, "Приём временно перегружен. Попробуйте позже или напишите нам.")
+        total_stamp = order_total.hit("all")
+        keep_ip = keep_total = False
         try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return _json_error(400, "Заявка должна быть в формате JSON.")
-        if not isinstance(data, dict) or not isinstance(data.get("brief"), dict):
-            return _json_error(400, "В заявке нет ответов клиента.")
+            if (request.content_length or 0) > MAX_ORDER_BYTES:
+                return _json_error(413, "Заявка слишком большая.")
+            try:
+                async with asyncio.timeout(read_timeout):
+                    raw = await _read_limited(request, MAX_ORDER_BYTES)
+            except TimeoutError:
+                return _json_error(408, "Заявка отправлялась слишком долго.")
+            if raw is None:
+                return _json_error(413, "Заявка слишком большая.")
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return _json_error(400, "Заявка должна быть в формате JSON.")
+            if not isinstance(data, dict) or not isinstance(data.get("brief"), dict):
+                return _json_error(400, "В заявке нет ответов клиента.")
+            if data.get(ORDER_TRAP):              # ловушка: ответ как обычно, но заявку не сохраняем и не шлём
+                keep_ip = True
+                trapped["count"] += 1
+                if not trap_log.blocked("all"):
+                    trap_log.hit("all")
+                    log.info("заявка с заполненной ловушкой отброшена, сеть %s; всего с запуска: %s",
+                             _network(ip), trapped["count"])
+                return web.json_response({"ok": True, "number": await fake_number()})
 
-        brief = data["brief"]
-        client_id = data.get("id") if isinstance(data.get("id"), str) else ""
-        text = data.get("text") if isinstance(data.get("text"), str) else ""
-        name = _clean(brief.get("name"), 80)
-        phone = _clean(brief.get("phone"), 30)
-        telegram = _clean(brief.get("tg"), 40).lstrip("@")
-        if not CLIENT_ID.match(client_id):
-            return _json_error(400, "У заявки нет номера.")
-        if not text.strip() or len(text) > MAX_TEXT_CHARS:
-            return _json_error(400, "Текст ТЗ пустой или слишком длинный.")
-        if not name:
-            return _json_error(400, "Не указано имя.")
-        if sum(ch.isdigit() for ch in phone) < 9 and not re.fullmatch(r"[A-Za-z0-9_]{4,32}", telegram):
-            return _json_error(400, "Нужен телефон или ник в Telegram.")
+            brief = data["brief"]
+            client_id = data.get("id") if isinstance(data.get("id"), str) else ""
+            text = data.get("text") if isinstance(data.get("text"), str) else ""
+            name = _clean(brief.get("name"), 80)
+            phone = _clean(brief.get("phone"), 30)
+            telegram = _clean(brief.get("tg"), 40).lstrip("@")
+            if not CLIENT_ID.match(client_id):
+                return _json_error(400, "У заявки нет номера.")
+            if not text.strip() or len(text) > MAX_TEXT_CHARS:
+                return _json_error(400, "Текст ТЗ пустой или слишком длинный.")
+            if not name:
+                return _json_error(400, "Не указано имя.")
+            if sum(ch.isdigit() for ch in phone) < 9 and not re.fullmatch(r"[A-Za-z0-9_]{4,32}", telegram):
+                return _json_error(400, "Нужен телефон или ник в Telegram.")
 
-        order_limit.hit(ip)
-        order_total.hit("all")
-        number, created = await storage.add_order(
-            client_id=client_id, name=name, phone=phone, telegram=telegram,
-            project=PROJECTS.get(str(brief.get("type")), "Проект"), estimate=_estimate_text(data.get("estimate")),
-            text=text.strip(), brief_json=json.dumps(brief, ensure_ascii=False)[:MAX_ORDER_BYTES],
-        )
-        if created:
-            log.info("заявка сохранена: номер %s", number)       # без имени и контактов: в журнал они не попадают
-            await storage.bump("order", today())
-            on_new_order()
-        return web.json_response({"ok": True, "number": number})
+            keep_ip = True
+            number, created = await storage.add_order(
+                client_id=client_id, name=name, phone=phone, telegram=telegram,
+                project=PROJECTS.get(str(brief.get("type")), "Проект"), estimate=_estimate_text(data.get("estimate")),
+                text=text.strip(), brief_json=json.dumps(brief, ensure_ascii=False)[:MAX_ORDER_BYTES],
+            )
+            trapped["last_number"] = max(trapped["last_number"], number)
+            if created:                           # дубль общий счётчик не тратит
+                keep_total = True
+                log.info("заявка сохранена: номер %s", number)   # без имени и контактов: в журнал они не попадают
+                await storage.bump("order", today())
+                on_new_order()
+            return web.json_response({"ok": True, "number": number})
+        finally:
+            if not keep_total:
+                order_total.undo("all", total_stamp)
+            if not keep_ip:
+                order_limit.undo(ip, ip_stamp)
 
     async def event(request: web.Request) -> web.Response:
         """Счётчик воронки. Хранится только число событий за день: ни адреса, ни устройства не записываются."""
@@ -532,7 +611,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
     if studio is not None:
         setup_studio(app, store=studio.store, studio=studio.studio, news=studio.news,
                      check_admin=check_admin, client_ip=lambda request: client_ip(request, cfg.trust_proxy, cfg.trusted_proxies),
-                     limiter=lambda limit, window: RateLimiter(limit, window), wake_worker=studio.wake_worker,
+                     limiter=lambda limit, window: RateLimiter(limit, window), read_timeout=read_timeout, wake_worker=studio.wake_worker,
                      wake_news=studio.wake_news, on_admin_action=on_admin_action, public=public, admin=admin)
     return app
 
