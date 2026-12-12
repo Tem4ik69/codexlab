@@ -26,7 +26,8 @@ from app.bot import Notifier, build_dispatcher, order_header, stats_text
 from app.config import Config, ConfigError
 from app.health import Health
 from app.storage import Storage
-from app.web import RateLimiter, client_ip, create_app, today
+from app import web as web_module
+from app.web import RateLimiter, _auth_key, client_ip, create_app, today
 from app.site_content import SiteStore
 from pgdb import database_for, needs_database
 
@@ -46,6 +47,13 @@ def order_body(client_id="order-0001", **brief):
     data.update(brief)
     return {"id": client_id, "brief": data, "text": "ТЕХНИЧЕСКОЕ ЗАДАНИЕ\n1. Цель",
             "estimate": {"lo": 3, "hi": 9, "wl": 1, "wh": 2}}
+
+
+def no_delay(case: unittest.TestCase) -> None:
+    """Неверный пароль отвечает с задержкой; в проверках она не нужна. Снимается по окончании проверки."""
+    patcher = mock.patch("app.web.AUTH_DELAY_STEP", 0.0)
+    patcher.start()
+    case.addCleanup(patcher.stop)
 
 
 class FakeTelegram:
@@ -91,6 +99,7 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
         (self.root / "site").mkdir()
         (self.root / "site" / "index.html").write_text(PAGE, encoding="utf-8")
         self.cfg = make_config(self.root)
+        no_delay(self)
         self.storage = Storage(await database_for(self))
         await self.storage.init()
         self.woken = 0
@@ -501,6 +510,7 @@ class AdminAccessCase(unittest.IsolatedAsyncioTestCase):
         (self.root / "site").mkdir()
         (self.root / "site" / "index.html").write_text(PAGE, encoding="utf-8")
         self.cfg = make_config(self.root, admin_chat_ids=(self.GROUP,), admin_user_ids=(self.ADMIN,), trust_proxy=True)
+        no_delay(self)
         self.storage = Storage(await database_for(self))
         await self.storage.init()
         self.alerts: list[str] = []
@@ -555,19 +565,18 @@ class AdminAccessCase(unittest.IsolatedAsyncioTestCase):
         await dispatcher.feed_update(self.bot, self.update(2, self.GROUP, self.MEMBER, "/id"))
         self.assertIn(f"Ваш личный номер: {self.MEMBER}", self.telegram.calls[-1][1]["text"])
 
-    async def test_total_password_limit_stops_guessing_from_many_addresses(self) -> None:
+    async def test_guessing_from_many_addresses_raises_alarm_but_keeps_login_open(self) -> None:
         wrong = {"Authorization": "Bearer не-тот-пароль"}
         for number in range(30):                                          # каждый раз новый адрес: лимит на адрес не срабатывает
             response = await self.client.post("/api/publish", data=PAGE, headers={**wrong, "X-Forwarded-For": f"8.8.{number}.1"})
             self.assertEqual(response.status, 401)
         wrong_alerts = [text for text in self.alerts if "Неверный пароль" in text]
         self.assertEqual(len(wrong_alerts), 10)                           # о каждом — но не больше 10 сообщений в час
-        self.assertIn("Подбор пароля", self.alerts[-1])                   # и одно — когда вход закрылся
+        self.assertIn("Подбор пароля", self.alerts[-1])                   # и одно — о подборе со многих адресов
         self.assertEqual(len(self.alerts), 11)
         right = {"Authorization": f"Bearer {quote(PASSWORD)}", "X-Forwarded-For": "8.8.200.1"}
-        blocked = await self.client.post("/api/publish", data=PAGE, headers=right)
-        self.assertEqual(blocked.status, 429)                             # по ответу нельзя понять, что пароль верный
-        self.assertEqual(len(self.alerts), 11)
+        self.assertEqual((await self.client.post("/api/publish", data=PAGE, headers=right)).status, 200)   # чужой подбор вход не закрыл
+        self.assertIn("Сайт опубликован", self.alerts[-1])
 
     async def test_each_wrong_password_is_reported(self) -> None:
         headers = {"Authorization": "Bearer не-тот-пароль", "X-Forwarded-For": "8.8.8.8"}
@@ -576,11 +585,11 @@ class AdminAccessCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Неверный пароль администратора", self.alerts[0])
         self.assertIn("POST /api/publish", self.alerts[0])
         self.assertIn("Адрес: 8.8.8.8", self.alerts[0])
-        self.assertIn("1 из 30", self.alerts[0])
+        self.assertIn("Неверных за час: 1, порог тревоги — 30", self.alerts[0])
         self.assertNotIn("не-тот-пароль", self.alerts[0])                 # сам введённый пароль в чат не уходит
         self.assertEqual((await self.client.post("/api/publish", data=PAGE, headers=headers)).status, 401)
         self.assertEqual(len(self.alerts), 2)
-        self.assertIn("2 из 30", self.alerts[1])
+        self.assertIn("Неверных за час: 2, порог тревоги — 30", self.alerts[1])
 
     async def test_publish_is_reported(self) -> None:
         headers = {"Authorization": f"Bearer {quote(PASSWORD)}", "X-Forwarded-For": "8.8.4.4"}
@@ -608,6 +617,161 @@ class AdminConfigCase(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ADMIN_USER_IDS": "-100500"}), mock.patch("app.config.load_env_file"):
             with self.assertRaises(ConfigError):
                 Config.from_env()
+
+
+class FakeSite:
+    """Сайт без базы: публикации только запоминаются."""
+
+    def __init__(self) -> None:
+        self.published: list[str] = []
+
+    async def page(self) -> None:
+        return None
+
+    async def publish(self, html: str) -> tuple[int, bool]:
+        self.published.append(html)
+        return len(self.published), True
+
+
+class AdminLoginThrottleCase(unittest.IsolatedAsyncioTestCase):
+    """Подбор пароля замедляют и отсекают по адресу; верный пароль с другого адреса проходит. База не нужна."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.cfg = make_config(root, trust_proxy=True)       # тестовый клиент ходит с 127.0.0.1 — как наш Caddy
+        self.sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:          # задержку запоминаем, но не ждём
+            self.sleeps.append(seconds)
+        sleep = mock.patch("app.web._auth_sleep", fake_sleep)
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        self.alerts: list[str] = []
+        self.site = FakeSite()
+        self.client = TestClient(TestServer(create_app(self.cfg, SimpleNamespace(db=None), lambda: None,
+                                                       on_admin_action=self.alerts.append, site=self.site)))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def publish(self, password: str, address: str) -> int:
+        headers = {"Authorization": f"Bearer {quote(password)}", "X-Forwarded-For": address}
+        return (await self.client.post("/api/publish", data=PAGE, headers=headers)).status
+
+    async def test_wrong_passwords_from_other_addresses_do_not_lock_out_admin(self) -> None:
+        for number in range(30):
+            self.assertEqual(await self.publish("не-тот-пароль", f"8.8.{number}.1"), 401)
+        self.assertTrue(any("Подбор пароля" in text for text in self.alerts))   # тревога ушла
+        self.assertEqual(await self.publish(PASSWORD, "9.9.9.9"), 200)          # а владелец входит
+        self.assertEqual(self.site.published, [PAGE])
+
+    async def test_many_wrong_passwords_from_one_address_get_429(self) -> None:
+        statuses = [await self.publish("не-тот-пароль", "8.8.8.8") for _ in range(8)]
+        self.assertEqual(statuses[:5], [401] * 5)
+        self.assertEqual(statuses[5:], [429] * 3)
+        self.assertEqual(await self.publish(PASSWORD, "8.8.8.8"), 429)          # этот адрес ждёт, даже с верным паролем
+        self.assertEqual(await self.publish(PASSWORD, "8.8.4.4"), 200)          # другой адрес — нет
+        self.assertEqual(self.sleeps, sorted(self.sleeps))                      # задержка растёт с числом ошибок адреса
+        self.assertGreater(self.sleeps[-1], self.sleeps[0])
+
+    async def test_delay_is_bounded(self) -> None:
+        for number in range(30):                                                # пять ошибок с каждого из шести адресов
+            self.assertEqual(await self.publish("не-тот-пароль", f"8.8.{number // 5}.1"), 401)
+        self.assertEqual(len(self.sleeps), 30)
+        self.assertEqual(max(self.sleeps), web_module.AUTH_DELAY_MAX)               # потолок достигнут, но не превышен
+
+    async def test_waiting_responses_are_limited(self) -> None:
+        with mock.patch("app.web.AUTH_MAX_WAITING", 0):                          # все места для ожидания заняты
+            self.assertEqual(await self.publish("не-тот-пароль", "8.8.8.8"), 429)   # неверный — отказ без ожидания
+            self.assertEqual(await self.publish(PASSWORD, "8.8.4.4"), 200)          # верный — проходит
+        self.assertEqual(self.sleeps, [])
+
+    async def test_concurrent_waits_are_capped_and_released(self) -> None:
+        release, all_waiting, waiting_now = asyncio.Event(), asyncio.Event(), [0]
+
+        async def held_sleep(seconds: float) -> None:          # ответы «висят», пока не отпустим
+            waiting_now[0] += 1
+            if waiting_now[0] == 3:
+                all_waiting.set()
+            await release.wait()
+        with mock.patch("app.web._auth_sleep", held_sleep), mock.patch("app.web.AUTH_MAX_WAITING", 3):
+            waiting = [asyncio.ensure_future(self.publish("не-тот-пароль", f"8.8.{n}.1")) for n in range(3)]
+            await asyncio.wait_for(all_waiting.wait(), 10)      # все трое встали в ожидание
+            self.assertEqual(await self.publish("не-тот-пароль", "8.8.9.1"), 429)   # четвёртому места нет
+            self.assertEqual(await self.publish(PASSWORD, "8.8.4.4"), 200)          # верный пароль не ждёт
+            release.set()
+            self.assertEqual(await asyncio.wait_for(asyncio.gather(*waiting), 10), [401] * 3)
+            self.assertEqual(await self.publish("не-тот-пароль", "8.8.10.1"), 401)  # места освободились
+
+    async def test_refusal_for_full_waiting_counts_against_address(self) -> None:
+        with mock.patch("app.web.AUTH_MAX_WAITING", 0):
+            for _ in range(5):
+                self.assertEqual(await self.publish("не-тот-пароль", "8.8.8.8"), 429)
+        self.assertEqual(await self.publish(PASSWORD, "8.8.8.8"), 429)          # пять неудач засчитаны адресу
+        self.assertEqual(await self.publish(PASSWORD, "8.8.4.4"), 200)
+
+    async def test_alarm_at_most_once_per_hour(self) -> None:
+        for number in range(70):
+            self.assertEqual(await self.publish("не-тот-пароль", f"8.8.{number}.1"), 401)
+        self.assertEqual(len([text for text in self.alerts if "Подбор пароля" in text]), 1)
+        self.assertEqual(len([text for text in self.alerts if "Неверный пароль" in text]), 10)
+        self.assertIn("порог тревоги — 30", self.alerts[0])
+
+    async def test_password_never_reaches_log(self) -> None:
+        with self.assertLogs("site.web", "INFO") as logs:
+            await self.publish("секрет-который-подбирают", "8.8.8.8")
+            await self.publish(PASSWORD, "8.8.4.4")
+        self.assertTrue(any("неверный пароль" in line for line in logs.output))
+        joined = "\n".join(logs.output)
+        self.assertNotIn("секрет-который-подбирают", joined)
+        self.assertNotIn(PASSWORD, joined)
+
+    async def test_short_password_warns_at_start(self) -> None:
+        with self.assertLogs("site.web", "WARNING") as logs:
+            create_app(make_config(Path(self.tmp.name), admin_password="short-pass-13"), SimpleNamespace(db=None),
+                       lambda: None, site=FakeSite())
+        self.assertIn("короче 16 символов", "\n".join(logs.output))
+        self.assertNotIn("short-pass-13", "\n".join(logs.output))                       # сам пароль в журнал не попадает
+
+    async def test_ipv6_failures_are_counted_per_48(self) -> None:
+        for number in range(5):                                 # пять разных сетей /64 внутри одной /48
+            self.assertEqual(await self.publish("не-тот-пароль", f"2001:db8:1:{number}::1"), 401)
+        self.assertEqual(await self.publish(PASSWORD, "2001:db8:1:ffff::9"), 429)    # вся /48 ждёт
+        self.assertEqual(await self.publish(PASSWORD, "2001:db8:2::1"), 200)         # соседняя /48 — нет
+
+    async def test_crowded_mode_tightens_limit_per_address(self) -> None:
+        for number in range(30):                                # подбор со многих адресов: порог тревоги достигнут
+            self.assertEqual(await self.publish("не-тот-пароль", f"8.8.{number}.1"), 401)
+        self.assertEqual(await self.publish("не-тот-пароль", "9.9.9.9"), 401)
+        self.assertEqual(await self.publish("не-тот-пароль", "9.9.9.9"), 401)
+        self.assertEqual(await self.publish("не-тот-пароль", "9.9.9.9"), 429)        # теперь хватает двух неудач
+        self.assertEqual(await self.publish(PASSWORD, "9.9.9.9"), 429)
+        self.assertEqual(await self.publish(PASSWORD, "7.7.7.7"), 200)               # верный пароль с чистого адреса проходит
+
+
+class RateLimiterCase(unittest.TestCase):
+    def test_reads_do_not_create_keys(self) -> None:
+        limiter = RateLimiter(limit=2, window=10)
+        self.assertFalse(limiter.blocked("a"))
+        self.assertEqual(limiter.count("b"), 0)
+        self.assertEqual(len(limiter._hits), 0)
+
+    def test_expired_keys_are_swept(self) -> None:
+        now = [0.0]
+        limiter = RateLimiter(limit=2, window=10, clock=lambda: now[0])
+        for number in range(RateLimiter.SWEEP_FROM - 1):
+            limiter.hit(f"old-{number}")
+        self.assertEqual(len(limiter._hits), RateLimiter.SWEEP_FROM - 1)
+        now[0] = 11.0                                           # окно у всех прошло
+        limiter.hit("new")                                      # словарь дорос до порога — уборка
+        self.assertEqual(list(limiter._hits), ["new"])
+        self.assertEqual(limiter.count("old-1"), 0)
+
+    def test_ipv6_auth_key_is_48(self) -> None:
+        self.assertEqual(_auth_key("2001:db8:1:2::/64"), "2001:db8:1::/48")
+        self.assertEqual(_auth_key("5.6.7.8"), "5.6.7.8")
+        self.assertEqual(_auth_key("unknown"), "unknown")
 
 
 if __name__ == "__main__":

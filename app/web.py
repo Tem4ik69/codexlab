@@ -11,7 +11,7 @@ import logging
 import random
 import re
 import time
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
@@ -34,6 +34,17 @@ log = logging.getLogger("site.web")
 
 MAX_ORDER_BYTES = 64 * 1024
 MAX_PUBLISH_BYTES = 12 * 1024 * 1024
+# Неверный пароль администратора: ответ задерживается на AUTH_DELAY_STEP секунд за каждую неудачу с этого адреса
+# (вдвое дольше, когда со всех адресов их больше порога тревоги), но не дольше AUTH_DELAY_MAX.
+# Одновременно ждут не больше AUTH_MAX_WAITING ответов: сверх этого неверный пароль сразу получает 429.
+# Честно: задержка мешает только последовательному подбору — параллельные запросы её не замечают.
+# Защищает лимит неудач на адрес (IPv6 — на сеть /48) и длинный случайный ADMIN_PASSWORD (16+ символов).
+AUTH_DELAY_STEP = 0.5
+AUTH_DELAY_MAX = 3.0
+AUTH_MAX_WAITING = 20
+AUTH_MIN_PASSWORD = 16             # короче — предупреждение в журнале при запуске
+AUTH_TOTAL_CAP = 10_000            # сколько неверных паролей за час помним со всех адресов: память не растёт без конца
+_auth_sleep = asyncio.sleep           # задержка неверного ответа; своё имя — чтобы проверки подменяли только её
 MAX_TEXT_CHARS = 20_000
 READ_TIMEOUT = 15.0        # секунд на тело заявки: медленная отправка не держит место в лимитах дольше
 BRAND_FILE = re.compile(r"[a-z0-9-]{1,40}\.(png|svg|ico)")    # файлы site/brand, которые сервер отдаёт как есть
@@ -113,21 +124,41 @@ def site_page_csp(html: str) -> str:
 class RateLimiter:
     """Не больше `limit` событий за `window` секунд на один ключ (обычно IP-адрес)."""
 
+    SWEEP_FROM = 1024                                  # с какого числа ключей начинаем убирать ключи с истёкшими событиями
+
     def __init__(self, limit: int, window: float, clock: Callable[[], float] = time.monotonic) -> None:
         self.limit, self.window, self._clock = limit, window, clock
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._hits: dict[str, deque[float]] = {}
+        self._sweep_at = self.SWEEP_FROM
 
-    def _trim(self, key: str) -> deque[float]:
-        hits, edge = self._hits[key], self._clock() - self.window
+    def _live(self, key: str) -> int:
+        """Сколько событий ключа ещё в окне. Проверка не заводит новых ключей, а истёкший ключ удаляет."""
+        hits = self._hits.get(key)
+        if hits is None:
+            return 0
+        edge = self._clock() - self.window
         while hits and hits[0] <= edge:
             hits.popleft()
-        return hits
+        if not hits:
+            del self._hits[key]
+        return len(hits)
 
     def blocked(self, key: str) -> bool:
-        return len(self._trim(key)) >= self.limit
+        return self._live(key) >= self.limit
 
     def count(self, key: str) -> int:
-        return len(self._trim(key))
+        return self._live(key)
+
+    def hit(self, key: str) -> float:
+        stamp = self._clock()
+        self._live(key)
+        self._hits.setdefault(key, deque()).append(stamp)
+        # Уборка ключей с истёкшими событиями — когда словарь вырос вдвое с прошлой уборки: в среднем O(1) на событие.
+        if len(self._hits) >= self._sweep_at:
+            for stale in list(self._hits):
+                self._live(stale)
+            self._sweep_at = max(self.SWEEP_FROM, 2 * len(self._hits))
+        return stamp
 
     def undo(self, key: str, stamp: float) -> None:
         """Вернуть место, занятое hit() (stamp — её ответ): запрос, ради которого его заняли, отклонён.
@@ -138,14 +169,8 @@ class RateLimiter:
                 hits.remove(stamp)
             except ValueError:
                 pass
-
-    def hit(self, key: str) -> float:
-        stamp = self._clock()
-        self._trim(key).append(stamp)
-        if len(self._hits) > 10_000:                      # не даём словарю расти бесконечно
-            for stale in [k for k, v in self._hits.items() if not v]:
-                del self._hits[stale]
-        return stamp
+            if not hits:
+                del self._hits[key]
 
 
 async def _read_limited(request: web.Request, limit: int) -> bytes | None:
@@ -216,6 +241,18 @@ def client_ip(request: web.Request, trust_proxy: bool, trusted: tuple[str, ...] 
     return _rate_key(request.remote or "unknown")
 
 
+def _auth_key(rate_key: str) -> str:
+    """Ключ лимита неудач входа: IPv6 — по сети /48. Провайдер нередко выдаёт клиенту /48 — это 65 536 сетей /64,
+    и по /64 подбор пароля шёл бы в 65 536 раз быстрее. IPv4 и прочее — как в client_ip."""
+    try:
+        net = ipaddress.ip_network(rate_key, strict=False)
+    except ValueError:
+        return rate_key
+    if net.version == 6 and net.prefixlen > 48:
+        return str(net.supernet(new_prefix=48))
+    return rate_key
+
+
 def _network(key: str) -> str:
     """Сеть адреса для журнала: IPv4 — /24, IPv6 — /64 (ключ лимита уже такой). Полный адрес в журнал не пишем."""
     try:
@@ -254,10 +291,17 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
     order_closed_alert = RateLimiter(limit=1, window=3600)  # о закрытом приёме — одно сообщение в час
     trap_log = RateLimiter(limit=1, window=600)            # о ловушке — в журнал не чаще раза в 10 минут
     trapped = {"count": 0, "last_number": 0, "loaded": False}
-    auth_fails = RateLimiter(limit=5, window=900)         # 5 неверных паролей за 15 минут
-    auth_total = RateLimiter(limit=30, window=3600)       # и не больше 30 в час со всех адресов: адрес можно подделать
+    auth_fails = RateLimiter(limit=5, window=900)         # 5 неверных паролей за 15 минут с адреса (IPv6 — с сети /48)
+    auth_crowded = RateLimiter(limit=2, window=3600)      # а во время подбора со многих адресов — 2 в час
+    auth_total = RateLimiter(limit=30, window=3600)       # 30 в час со всех адресов — тревога, задержка и строже лимит
+                                                          # на адрес; верный пароль это не задевает
     auth_alerts = RateLimiter(limit=10, window=3600)      # о неверном пароле — не больше 10 сообщений в час, чтобы не засыпать чат
+    auth_alarm = RateLimiter(limit=1, window=3600)        # о подборе со многих адресов — одно сообщение в час
+    auth_waiting = [0]                                    # сколько неверных паролей сейчас ждут ответа
     event_limit = RateLimiter(limit=30, window=600)       # счётчик воронки: до 30 событий за 10 минут с адреса
+
+    if cfg.publish_enabled and len(cfg.admin_password) < AUTH_MIN_PASSWORD:
+        log.warning("ADMIN_PASSWORD короче %s символов: задайте длинный случайный пароль", AUTH_MIN_PASSWORD)
 
     @web.middleware
     async def headers(request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
@@ -364,29 +408,46 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         ip = client_ip(request, cfg.trust_proxy, cfg.trusted_proxies)
         if not cfg.publish_enabled:
             return _json_error(403, "Не задан ADMIN_PASSWORD.")
-        # Обе проверки — до сравнения пароля: иначе во время блокировки подбор всё равно отличал бы верный пароль
-        if auth_fails.blocked(ip):
-            return _json_error(429, "Слишком много попыток. Подождите 15 минут.")
-        if auth_total.blocked("all"):
-            return _json_error(429, "Слишком много попыток со всех адресов. Подождите до часа.")
+        key = _auth_key(ip)
+        # Лимит на адрес — до сравнения пароля: иначе во время блокировки подбор всё равно отличал бы верный пароль.
+        # Общего запрета на вход нет: чужие попытки с других адресов не должны закрывать вход владельцу.
+        # Во время подбора со многих адресов лимит на адрес строже: 2 неудачи в час.
+        if auth_fails.blocked(key) or (auth_total.blocked("all") and auth_crowded.blocked(key)):
+            return _json_error(429, "Слишком много попыток. Подождите и попробуйте позже.")
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
         password = unquote(token.strip()) if scheme.lower() == "bearer" else ""
-        if not hmac.compare_digest(password.encode("utf-8"), cfg.admin_password.encode("utf-8")):
-            auth_fails.hit(ip)
+        if hmac.compare_digest(password.encode("utf-8"), cfg.admin_password.encode("utf-8")):
+            return None
+        auth_fails.hit(key)
+        auth_crowded.hit(key)
+        if auth_total.count("all") < AUTH_TOTAL_CAP:
             auth_total.hit("all")
-            log.warning("%s: неверный пароль администратора, адрес %s", request.path, ip)
-            tries = auth_total.count("all")
-            if not auth_alerts.blocked("all") and not auth_total.blocked("all"):
-                auth_alerts.hit("all")
-                quiet = "\nДальше в этот час — только сообщение, если вход закроется." if auth_alerts.blocked("all") else ""
-                on_admin_action(f"⚠️ Неверный пароль администратора\nДействие: {request.method} {request.path}\n"
-                                f"Адрес: {ip}\nНеверных за час: {tries} из {auth_total.limit}{quiet}")
-            if auth_total.blocked("all"):
-                log.warning("вход администратора закрыт: слишком много неверных паролей")
-                on_admin_action("🚨 Подбор пароля администратора: 30 неверных попыток за час.\n"
-                                "Вход закрыт примерно на час, с верным паролем тоже. Сайт работает как обычно.")
-            return _json_error(401, "Неверный пароль.")
-        return None
+        log.warning("%r: неверный пароль администратора, адрес %s", request.path, ip)
+        tries = auth_total.count("all")
+        crowded = tries >= auth_total.limit                  # подбор со многих адресов: тревога и задержка вдвое
+        if not auth_alerts.blocked("all") and not crowded:
+            auth_alerts.hit("all")
+            quiet = "\nДальше в этот час — только сообщение о подборе со многих адресов." if auth_alerts.blocked("all") else ""
+            on_admin_action(f"⚠️ Неверный пароль администратора\nДействие: {request.method} {request.path}\n"
+                            f"Адрес: {ip}\nНеверных за час: {tries}, порог тревоги — {auth_total.limit}{quiet}")
+        if crowded and not auth_alarm.blocked("all"):
+            auth_alarm.hit("all")
+            log.warning("подбор пароля администратора: %s неверных за час со всех адресов", tries)
+            on_admin_action(f"🚨 Подбор пароля администратора: {tries} неверных попыток за час.\n"
+                            "Вход открыт для верного пароля; неверные ответы замедлены, частые адреса получают отказ. "
+                            "Если пароль мог утечь — смените ADMIN_PASSWORD.")
+        # Задержка растёт с числом неудач этого адреса и ограничена сверху; число ждущих ответов тоже ограничено,
+        # чтобы подбор не держал открытыми сколько угодно соединений.
+        if auth_waiting[0] >= AUTH_MAX_WAITING:
+            return _json_error(429, "Слишком много попыток. Попробуйте позже.")
+        delay = min(AUTH_DELAY_MAX, AUTH_DELAY_STEP * auth_fails.count(key) * (2 if crowded else 1))
+        if delay > 0:
+            auth_waiting[0] += 1
+            try:
+                await _auth_sleep(delay)
+            finally:
+                auth_waiting[0] -= 1
+        return _json_error(401, "Неверный пароль.")
 
     async def fake_number() -> int:
         """Номер для ответа ловушке: правдоподобный (чуть больше последнего настоящего), но не номер настоящей заявки.
