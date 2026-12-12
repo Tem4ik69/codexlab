@@ -249,6 +249,50 @@ class BriefBotCase(TelegramCase):
         self.assertEqual((order.telegram, order.phone, order.project), ("navbat_owner", "", "Telegram-бот · из Telegram-бота"))
         self.assertIn("Сжатый срок", order.text)                                         # ТЗ для студии — по-русски
 
+    async def restart(self) -> None:
+        """Как релиз: новый процесс — новый диспетчер, память пустая, база та же."""
+        self.dispatcher = build_dispatcher(self.cfg, self.storage, news=self.news, rates=FixedRates(), wake_orders=self.wake)
+
+    async def test_brief_survives_restart(self) -> None:
+        chat = 720
+        await self.feed(command(0, chat, "/brief"), press(0, chat, "b:type:landing"), text_message(0, chat, "Tabassum"))
+        self.assertIn("Шаг 3 из 12", self.last(chat)["text"])
+        await self.restart()
+        await self.feed(press(0, chat, "b:skip"))                                        # продолжает с того же шага
+        self.assertIn("Шаг 4 из 12", self.last(chat)["text"])
+        await self.feed(press(0, chat, "b:next"), press(0, chat, "b:next"), press(0, chat, "b:next"),
+                        press(0, chat, "b:brand:yes"), press(0, chat, "b:content:part"), press(0, chat, "b:deadline:month"),
+                        press(0, chat, "b:budget:b2"), text_message(0, chat, "Нигора"), contact(0, chat, "998901234567"))
+        self.assertIn("Компания: Tabassum", self.last(chat)["text"])                    # ответ до перезапуска не потерян
+        await self.restart()
+        await self.feed(press(0, chat, "b:send"))
+        self.assertEqual([o.name for o in await self.storage.last(5)], ["Нигора"])
+        rows = await self.storage.db.run(lambda conn: conn.execute(
+            "SELECT state, data FROM bot_states WHERE chat_id = %s", (chat,)).fetchall())
+        self.assertEqual(rows, [])                                                      # заявка ушла — разговор и контакты стёрты
+
+    async def test_language_and_currency_survive_restart(self) -> None:
+        chat = 730
+        await self.feed(command(0, chat, "/start"), press(0, chat, "ui:lang:uz"), press(0, chat, "cur:usd:list"))
+        await self.restart()
+        await self.feed(command(0, chat, "/prices"))
+        self.assertIn("tariflari", self.last(chat)["text"])
+        self.assertIn("USD", self.last(chat)["text"])
+
+    async def test_abandoned_brief_is_forgotten(self) -> None:
+        chat = 740
+        await self.feed(command(0, chat, "/brief"), press(0, chat, "b:type:landing"), text_message(0, chat, "Tabassum"))
+        await self.storage.db.run(lambda conn: conn.execute(
+            "UPDATE bot_states SET updated_at = '2026-01-01T00:00:00+00:00' WHERE chat_id = %s", (chat,)))
+        await self.restart()
+        calls = len(self.telegram.calls)
+        await self.feed(press(0, chat, "b:skip"))                                        # 8 дней тишины — разговора нет
+        self.assertNotIn("Шаг 4 из 12", " ".join(f.get("text", "") for _, f in self.telegram.calls[calls:]))
+        await self.feed(command(0, 741, "/brief"))                                       # любая запись чистит брошенные
+        left = await self.storage.db.run(lambda conn: conn.execute(
+            "SELECT count(*) AS n FROM bot_states WHERE chat_id = %s", (chat,)).fetchone()["n"])
+        self.assertEqual(left, 0)
+
     async def test_cancel_and_stale_buttons(self) -> None:
         chat = 900
         await self.feed(command(0, chat, "/brief"), press(0, chat, "b:type:corp"), command(0, chat, "/cancel"))

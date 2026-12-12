@@ -187,7 +187,8 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
         for sql in ("SELECT name, phone FROM orders", "SELECT * FROM orders", "DELETE FROM orders",
                     "UPDATE orders SET delivered = 1", "SELECT * FROM subscribers", "SELECT name, phone FROM leads",
                     "UPDATE projects SET status = 'failed'", "DELETE FROM site_publications", "SELECT * FROM lessons",
-                    "TRUNCATE events", "CREATE TABLE intruder (x int)", "ALTER ROLE codexlab_web SUPERUSER"):
+                    "TRUNCATE events", "CREATE TABLE intruder (x int)", "ALTER ROLE codexlab_web SUPERUSER",
+                    "SELECT * FROM bot_states", "DELETE FROM bot_states", "SELECT * FROM chat_prefs"):
             with self.subTest(sql=sql):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     await self.web_db.run(lambda conn, sql=sql: conn.execute(sql))
