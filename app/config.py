@@ -48,7 +48,6 @@ class Config:
     site_dir: Path
     data_dir: Path
     trust_proxy: bool
-    cloud_proxy: bool = False            # за прокси облачной платформы (Render): адрес посетителя — из X-Forwarded-For
     order_retention_days: int = 180      # срок хранения заявок; столько же обещает политика конфиденциальности. 0 — не удалять
     # студия white-label сайтов и новости
     public_url: str = ""                 # адрес сервера снаружи, для ссылок в Telegram: https://codexlab.uz
@@ -129,10 +128,8 @@ class Config:
                 raise ConfigError(f"{key} должен быть от {low} до {high}.")
             return value
 
-        # TRUST_PROXY: 1 — прокси на этой же машине (Caddy, nginx), cloud — прокси облачной платформы, 0 — без прокси.
-        # Не задан и сервер на Render (Render сам выставляет RENDER) — значит, облачная платформа.
-        proxy = env("TRUST_PROXY")
-        proxy = (proxy if proxy is not None else ("cloud" if env("RENDER", "").strip() else "1")).strip().lower()
+        # TRUST_PROXY: 1 — за прокси (Caddy на этой машине или машина сайта из TRUSTED_PROXIES), 0 — без прокси.
+        proxy = (env("TRUST_PROXY") or "1").strip().lower()
 
         public_url = env("PUBLIC_URL", "").strip().rstrip("/")
         if public_url and not public_url.startswith(("https://", "http://")):
@@ -170,9 +167,9 @@ class Config:
             proxies.append(part)
 
         # INDEXNOW: 1 — сообщать поисковикам о новой версии сайта, 0 — нет. Не задан — да, если сервер
-        # смотрит в интернет: на Render (он сам выставляет RENDER) или задан PUBLIC_URL.
+        # смотрит в интернет (задан PUBLIC_URL).
         indexnow = env("INDEXNOW", "").strip().lower()
-        indexnow_on = indexnow in ("1", "true", "yes") or (indexnow == "" and bool(env("RENDER", "").strip() or public_url))
+        indexnow_on = indexnow in ("1", "true", "yes") or (indexnow == "" and bool(public_url))
 
         return cls(
             bot_token=env("BOT_TOKEN", "").strip(),
@@ -184,7 +181,6 @@ class Config:
             site_dir=_path(env("SITE_DIR", ""), "site"),
             data_dir=_path(env("DATA_DIR", ""), "data"),
             trust_proxy=proxy not in ("0", "false", "no", ""),
-            cloud_proxy=proxy == "cloud",
             public_url=public_url,
             order_retention_days=number("ORDER_RETENTION_DAYS", 180, 0, 3650),
             studio_enabled=env("STUDIO_ENABLED", "1").strip() not in ("0", "false", "no"),

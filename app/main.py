@@ -116,8 +116,6 @@ async def serve(cfg: Config, db: Database) -> None:
         log.warning("в ADMIN_CHAT_IDS есть группа, а ADMIN_USER_IDS пуст: заявки в группу придут, но управлять ботом из неё никто не сможет")
     if cfg.role != "web" and not cfg.publish_enabled:
         log.warning("ADMIN_PASSWORD не задан: публикация из админки выключена")
-    if cfg.cloud_proxy:
-        log.info("адрес посетителя берём из X-Forwarded-For прокси облачной платформы (TRUST_PROXY=cloud)")
 
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
