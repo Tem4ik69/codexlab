@@ -24,6 +24,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            ReplyKeyboardMarkup, ReplyKeyboardRemove, User)
 
 from app.config import BRAND
+from app.db import Conn, Database, utc_now
 from app.rates import Rate, RateService
 from app.storage import Storage
 from app.site_content import SiteContent
@@ -388,10 +389,18 @@ def lang_of(user: User | None) -> str:
 
 
 class ChatPrefs:
-    """Язык и валюта, которые выбрал человек. Держим в памяти: после перезапуска язык снова берётся из Telegram."""
+    """Язык и валюта, которые выбрал человек.
 
-    def __init__(self) -> None:
+    Обработчики читают и меняют их синхронно, из памяти. С базой (db) выбор переживает перезапуск: перед
+    обновлением ChatPrefsMiddleware (app/bot_state.py) вызывает load — чат подгружается из chat_prefs один раз,
+    после — save записывает то, что сменили. Без базы (db=None) — только память, как раньше.
+    """
+
+    def __init__(self, db: "Database | None" = None) -> None:
+        self._db = db
         self._prefs: dict[int, dict[str, str]] = {}
+        self._loaded: set[int] = set()
+        self._dirty: set[int] = set()
 
     def lang(self, chat_id: int, user: User | None) -> str:
         return self._prefs.get(chat_id, {}).get("lang") or lang_of(user)
@@ -401,6 +410,41 @@ class ChatPrefs:
 
     def set(self, chat_id: int, **values: str) -> None:
         self._prefs.setdefault(chat_id, {}).update(values)
+        self._dirty.add(chat_id)
+
+    async def load(self, chat_id: int) -> None:
+        """Выбор чата из базы — один раз за жизнь процесса; дальше — из памяти."""
+        if self._db is None or chat_id in self._loaded:
+            return
+
+        def work(conn: "Conn") -> dict[str, str]:
+            row = conn.execute("SELECT lang, cur FROM chat_prefs WHERE chat_id = %s", (chat_id,)).fetchone()
+            return {k: v for k, v in (row or {}).items() if v}
+
+        stored = await self._db.run(work)
+        # Пока читали, человек мог уже сменить выбор в этом процессе — его не затираем
+        self._prefs[chat_id] = {**stored, **self._prefs.get(chat_id, {})}
+        self._loaded.add(chat_id)
+
+    async def save(self) -> None:
+        """Записать в базу чаты, где выбор сменили."""
+        if self._db is None or not self._dirty:
+            return
+        rows = []
+        while self._dirty:
+            chat_id = self._dirty.pop()
+            prefs = self._prefs.get(chat_id, {})
+            rows.append((chat_id, prefs.get("lang"), prefs.get("cur")))
+        now = utc_now()
+
+        def work(conn: "Conn") -> None:
+            for chat_id, lang, cur in rows:
+                conn.execute(
+                    "INSERT INTO chat_prefs (chat_id, lang, cur, updated_at) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (chat_id) DO UPDATE SET lang = EXCLUDED.lang, cur = EXCLUDED.cur, "
+                    "updated_at = EXCLUDED.updated_at", (chat_id, lang, cur, now))
+
+        await self._db.run(work)
 
 
 # ---------- Цены и расчёт ----------

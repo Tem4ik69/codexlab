@@ -13,6 +13,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, Message
 
+from app.bot_state import ChatPrefsMiddleware, PgStateStorage
 from app.brief_bot import ChatPrefs, SitePricing, build_brief_router, main_menu, welcome_text
 from app.site_content import SiteContent, SiteStore
 from app.config import Config
@@ -176,7 +177,7 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
                      wake_orders: Callable[[], None] = lambda: None, site: SiteContent | None = None) -> Dispatcher:
     router = Router()
     is_admin = lambda message: cfg.is_admin(message.chat.id, message.from_user.id if message.from_user else None)
-    prefs = ChatPrefs()                       # язык и валюта, которые выбрал человек
+    prefs = ChatPrefs(storage.db)             # язык и валюта, которые выбрал человек; переживают перезапуск
     has_studio = studio_store is not None
 
     @router.message(CommandStart())
@@ -244,7 +245,9 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
         removed = await storage.forget(int(arg))
         await message.answer(f"Заявка № {arg} удалена." if removed else f"Заявки № {arg} нет.")
 
-    dispatcher = Dispatcher()
+    # Шаг разговора (конструктор ТЗ, заказ сайта) и язык с валютой — в базе: релиз не обрывает клиента на полпути
+    dispatcher = Dispatcher(storage=PgStateStorage(storage.db))
+    dispatcher.update.outer_middleware(ChatPrefsMiddleware(prefs))
     dispatcher.include_router(router)
     # Тарифы и конструктор ТЗ — раньше студии: их состояния и /cancel должны срабатывать первыми
     dispatcher.include_router(build_brief_router(cfg.admin_users, storage, SitePricing(site or SiteContent(cfg.index_file, SiteStore(storage.db))), prefs, rates=rates,
