@@ -17,7 +17,7 @@ from app.config import Config
 from app.indexnow import IndexNow
 from app.storage import Storage
 from app.web import create_app
-from pgdb import database_for
+from pgdb import database_for, needs_database
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
@@ -73,6 +73,7 @@ class KeyTest(unittest.TestCase):
         self.assertNotIn("https://codexlab.uz/partners", hidden["urlList"])
 
 
+@needs_database
 class IndexNowCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

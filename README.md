@@ -498,8 +498,15 @@ sudo -u postgres createdb --owner codexlab codexlab_test
 и запускайте:
 
 ```bash
-venv/bin/python -m unittest discover -s tests -v
+venv/bin/python tests/run.py unit          # без базы, секунды: логика, вёрстка, SEO, скрипты выкладки
+venv/bin/python tests/run.py integration   # с базой: хранилища, сервер, роли машин, студия
+venv/bin/python tests/run.py all           # всё (то же, что python -m unittest discover -s tests)
 ```
+
+Проверка, которой нужна база, помечается у класса `@needs_database` (`from pgdb import needs_database`) — тогда
+она идёт в integration. Без метки она считается unit, и в режиме unit, если всё-таки пойдёт в базу, сразу упадёт
+с подсказкой поставить метку. В CI это две задачи `tests.yml`: `unit` — без базы, `tests` — с PostgreSQL и сборкой
+образа; кнопка релиза ждёт обе.
 
 Адрес тестовой базы — `TEST_DATABASE_URL`, по умолчанию `postgresql://codexlab:codexlab@localhost:5432/codexlab_test`.
 База не отвечает — проверки с базой сразу падают с подсказкой (команда выше), а не ждут по 30 секунд каждая.

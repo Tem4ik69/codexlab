@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from app.rates import CBU_URL, FRESH_FOR, MAX_AGE, NBU_URL, RETRY_AFTER, RateService, parse_cbu, parse_nbu
 from app.storage import Storage
 from app.web import create_app
-from pgdb import database_for
+from pgdb import database_for, needs_database
 from test_server import PAGE, make_config
 
 NBU = [{"title": "UAE Dirham", "code": "AED", "cb_price": "3445.67", "nbu_buy_price": "", "nbu_cell_price": "", "date": "20.10.2026 09:00:00"},
@@ -58,6 +58,7 @@ class ParseCase(unittest.TestCase):
         self.assertIsNone(parse_cbu([{"Ccy": "USD", "Rate": "0"}]))
 
 
+@needs_database
 class ServiceCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

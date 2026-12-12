@@ -19,7 +19,7 @@ from app.news import NewsStore
 from app.storage import Storage
 from app.studio.store import StudioStore
 from app.web import StudioContext, client_ip, create_app
-from pgdb import database_for, test_url
+from pgdb import database_for, needs_database, test_url
 
 PASSWORD = "очень-длинный-пароль-123"
 CADDYFILE = Path(__file__).resolve().parent.parent / "deploy" / "uzcloud" / "caddy" / "Caddyfile"
@@ -64,6 +64,7 @@ class ClientIpTest(unittest.TestCase):
         self.assertEqual(client_ip(request("10.0.0.5", "5.6.7.8"), True), "10.0.0.5")                      # список пуст — только 127.0.0.1
 
 
+@needs_database
 class RoutesCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -127,6 +128,7 @@ class RoutesCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((health["ok"], health["role"]), (True, role))
 
 
+@needs_database
 class EventsCase(unittest.IsolatedAsyncioTestCase):
     async def test_listener_wakes_handlers(self) -> None:
         db = await database_for(self)
@@ -173,6 +175,7 @@ class EventsCase(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 5)                                     # остановка не ждёт новой попытки
 
 
+@needs_database
 class SchemaWaitCase(unittest.IsolatedAsyncioTestCase):
     async def test_web_machine_waits_for_schema(self) -> None:
         db = await database_for(self)

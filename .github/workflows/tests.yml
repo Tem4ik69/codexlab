@@ -14,6 +14,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Без базы: логика, вёрстка, SEO, скрипты выкладки — быстрый ответ на каждый push
+  unit:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Действия — по SHA коммита: тег можно передвинуть на чужой код
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version-file: .python-version
+          cache: pip
+      - name: Зависимости
+        run: pip install -r requirements.txt
+      # Проверка без метки @needs_database, пошедшая в базу, здесь падает (tests/pgdb.py)
+      - name: Проверки без базы
+        run: python tests/run.py unit -v
+      # Скрипты выкладки и workflow — до кнопки релиза, а не на машинах
+      - name: Скрипты выкладки
+        run: shellcheck deploy/uzcloud/*.sh
+      # Caddyfile — тем же образом Caddy, что на машине сайта (compose.web.yml):
+      # битый файл останавливается здесь, а не на машине
+      - name: Caddyfile
+        run: |
+          image=$(sed -nE 's#^ *image: *([^ ]*/caddy:[^ ]*).*#\1#p' deploy/uzcloud/compose.web.yml | head -n 1)
+          docker run --rm --network none \
+            -e SITE_HOSTS="new.codexlab.uz" -e ADMIN_UPSTREAM="10.0.0.6:8080" \
+            -e ROBOTS_HEADER='X-Robots-Tag "noindex, nofollow"' \
+            -v "$PWD/deploy/uzcloud/caddy:/etc/caddy:ro" "$image" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Workflow
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+
+  # С базой: хранилища, сервер, роли машин, студия — на настоящем PostgreSQL; и образ Docker
   tests:
     # PR из ветки этого же репозитория уже проверен по push — второй раз не гоняем; PR из чужой копии — проверяем
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
@@ -37,7 +71,6 @@ jobs:
     env:
       TEST_DATABASE_URL: postgresql://codexlab:codexlab@localhost:5432/codexlab_test
     steps:
-      # Действия — по SHA коммита: тег можно передвинуть на чужой код
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -45,23 +78,8 @@ jobs:
           cache: pip
       - name: Зависимости
         run: pip install -r requirements.txt
-      - name: Проверки
-        run: python -m unittest discover -s tests -v
-      # Скрипты выкладки и workflow — до кнопки релиза, а не на машинах
-      - name: Скрипты выкладки
-        run: shellcheck deploy/uzcloud/*.sh
-      # Caddyfile — тем же образом Caddy, что на машине сайта (compose.web.yml):
-      # битый файл останавливается здесь, а не на машине
-      - name: Caddyfile
-        run: |
-          image=$(sed -nE 's#^ *image: *([^ ]*/caddy:[^ ]*).*#\1#p' deploy/uzcloud/compose.web.yml | head -n 1)
-          docker run --rm --network none \
-            -e SITE_HOSTS="new.codexlab.uz" -e ADMIN_UPSTREAM="10.0.0.6:8080" \
-            -e ROBOTS_HEADER='X-Robots-Tag "noindex, nofollow"' \
-            -v "$PWD/deploy/uzcloud/caddy:/etc/caddy:ro" "$image" \
-            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-      - name: Workflow
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+      - name: Проверки с базой
+        run: python tests/run.py integration -v
       # Тот же образ, что уедет на машины (deploy/uzcloud): собирается и отвечает на /api/health
       - name: Образ Docker
         run: docker build -t codexlab:ci .

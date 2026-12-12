@@ -30,7 +30,7 @@ from app.studio.store import StudioStore
 from app.studio.worker import StudioWorker
 from app.user_bot import parse_contacts
 from app.web import StudioContext, create_app
-from pgdb import database_for
+from pgdb import database_for, needs_database
 from test_news import TelegramCase, command, press, text_message
 from test_server import PASSWORD, make_config
 
@@ -119,6 +119,7 @@ class SpecCase(unittest.TestCase):
         self.assertEqual(len(BY_ID), 20)
 
 
+@needs_database
 class PipelineCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -278,6 +279,7 @@ class PipelineCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.store.site_html("rev", 2))
 
 
+@needs_database
 class StudioWebCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -349,6 +351,7 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.get(project.id)).rating, 5)
 
 
+@needs_database
 class WizardCase(TelegramCase):
     async def test_order_site_through_bot(self) -> None:
         cfg = make_config(self.root, admin_chat_ids=(111,))
