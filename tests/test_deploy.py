@@ -74,6 +74,59 @@ class WorkflowsCase(unittest.TestCase):
         self.assertNotEqual(run("Tem4ik69", "refs/heads/uzcloud", allowed=""), 0)  # список пуст — никому
         self.assertNotEqual(run("tem4ik", "refs/heads/uzcloud"), 0)          # часть логина не считается
 
+    def test_release_gate_checks_who_pressed(self):
+        """При перезапуске github.actor — первый запускавший; проверяется тот, кто нажал."""
+        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        gate = re.search(r"- name: Кто и откуда выкладывает\n(.*?)\n\n", text, re.S).group(1)
+        self.assertIn("ACTOR: ${{ github.triggering_actor }}", gate)
+        self.assertNotIn("github.actor }}", gate)
+
+    def test_release_in_production_environment(self):
+        """Секреты — окружения production; запись релиза ставит сам GitHub, второй — нет."""
+        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"\n    environment:\n      name: production\n      url: https://")
+        self.assertNotIn("deployments: write", text)
+        self.assertNotRegex(text, r'gh api "repos/\$GITHUB_REPOSITORY/deployments" --input')
+        self.assertIn("deployments?environment=production", text)  # прошлый релиз — по записям окружения
+
+    def test_release_known_hosts(self):
+        """Без PROD_KNOWN_HOSTS — стоп; ключи с машин берутся только при подготовке машин."""
+        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        step = re.search(r"- name: SSH\n.*?run: \|\n(.*?)\n\n      - name:", text, re.S).group(1)
+        script = "\n".join(line[10:] for line in step.splitlines())
+        script = script[script.index("# Ключи машин"):].replace("~/.ssh/known_hosts", '"$KH"')
+        # Вместо сети — заглушки: сайт и админка отвечают своими ключами, вызовы — в журнал
+        stubs = (
+            'ssh-keyscan() { echo keyscan >> calls; echo "$HOST ssh-ed25519 WEBKEY"; }\n'
+            'ssh() { echo ssh >> calls; echo "$ADMIN_IP ssh-ed25519 ADMINKEY"; }\n'
+        )
+
+        def run(known, bootstrap):
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {"PATH": os.environ["PATH"], "HOST": "203.0.113.5", "ADMIN_IP": "10.0.0.6",
+                       "BOOTSTRAP_USER": "root", "KNOWN_HOSTS": known, "BOOTSTRAP": bootstrap,
+                       "KH": "known_hosts", "GITHUB_STEP_SUMMARY": "summary"}
+                res = subprocess.run(["bash", "-c", "set -euo pipefail\n" + stubs + script], env=env,
+                                     cwd=tmp, capture_output=True, text=True)
+                read = lambda name: (Path(tmp) / name).read_text(encoding="utf-8") if (Path(tmp) / name).exists() else ""
+                return res.returncode, read("known_hosts"), read("summary"), read("calls"), res.stdout
+
+        code, known, _, calls, _ = run("203.0.113.5 ssh-ed25519 PINNED", "false")
+        self.assertEqual(code, 0)
+        self.assertEqual(known.strip(), "203.0.113.5 ssh-ed25519 PINNED")
+        self.assertEqual(calls, "")                                      # закреплены — машины не спрашиваем
+
+        code, known, _, calls, out = run("", "false")
+        self.assertNotEqual(code, 0)                                     # без ключей и без подготовки — стоп
+        self.assertEqual((known, calls), ("", ""))                       # и ключи с машин не берутся
+        self.assertIn("PROD_KNOWN_HOSTS", out)
+
+        code, known, summary, calls, _ = run("", "true")
+        self.assertEqual(code, 0)                                        # подготовка новых машин — как раньше
+        self.assertIn("WEBKEY", known)
+        self.assertIn("ADMINKEY", known)
+        self.assertIn("PROD_KNOWN_HOSTS", summary)                       # что сохранить — в сводке
+
 
 class ReleaseFilesCase(unittest.TestCase):
     """Файлы выкладки у каждой версии свои; Caddyfile проверяется до машины."""
