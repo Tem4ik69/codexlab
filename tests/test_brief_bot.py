@@ -24,8 +24,10 @@ RATE = Rate(usd=12650.43, date="2026-10-20", source="nbu", fetched=time.time())
 class FixedRates:
     def __init__(self, rate: Rate | None = RATE) -> None:
         self.rate = rate
+        self.calls = 0
 
     async def usd(self) -> Rate | None:
+        self.calls += 1
         return self.rate
 
 
@@ -87,6 +89,15 @@ class PricingCase(unittest.TestCase):
         self.assertEqual(estimate(rich, pricing), {"lo": 34.0, "hi": 101.0, "wl": 3, "wh": 7, "over": True})
         self.assertIsNone(estimate({"type": "spaceship"}, pricing))
 
+    def test_extra_pages_cost_like_on_site(self) -> None:
+        pricing = read_pricing(Path("missing"))
+        landing = {"type": "landing", "features": ["form", "tg", "analytics"], "langs": ["ru"]}
+        # базовые 7 разделов + «Калькулятор» + свои «Блог», «Карьера»: 3 лишних × 0,4…1 млн и ¼ недели — как estimate() на сайте
+        more = {**landing, "pages": TYPES["landing"]["pages"] + ["Калькулятор"], "pagesExtra": "Блог\nКарьера; "}
+        self.assertEqual(estimate(more, pricing), {"lo": 4.0, "hi": 10.0, "wl": 1, "wh": 3, "over": False})
+        fewer = {**landing, "pages": ["Главная"]}                   # меньше базового набора — не дешевле
+        self.assertEqual(estimate(fewer, pricing), estimate(landing, pricing))
+
     def test_dollars_like_on_site(self) -> None:
         self.assertEqual((to_usd(3, RATE.usd), to_usd(9, RATE.usd), to_usd(90, RATE.usd)), (240, 710, 7100))
         pricing = read_pricing(Path("missing"))
@@ -143,7 +154,8 @@ class BriefBotCase(TelegramCase):
         self.news = NewsStore(await database_for(self))
         await self.news.init()
         self.woken = 0
-        self.dispatcher = build_dispatcher(self.cfg, self.storage, news=self.news, rates=FixedRates(), wake_orders=self.wake)
+        self.rates = FixedRates()
+        self.dispatcher = build_dispatcher(self.cfg, self.storage, news=self.news, rates=self.rates, wake_orders=self.wake)
         self.update_id = 0
 
     def wake(self) -> None:
@@ -178,6 +190,7 @@ class BriefBotCase(TelegramCase):
         self.assertIn("Telegram-бот — 2–12 млн сум, 1–3 недели", text)
         self.assertIn("Мобильное приложение — 15–30 млн сум, 4–8 недель", text)
         self.assertIn("Редизайн сайта — 4–15 млн сум, 2–5 недель", text)
+        self.assertEqual(self.rates.calls, 0)                    # цены в сумах — за курсом NBU не ходим
         await self.feed(press(0, 600, "cur:usd:list"))
         text = self.last(600)["text"]
         self.assertIn("Лендинг — 240–550 USD", text)

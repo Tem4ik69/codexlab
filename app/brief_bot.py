@@ -509,6 +509,11 @@ def _half_up(x: float) -> float:
     return math.floor(x * 2 + 0.5) / 2
 
 
+def _lines(value: object) -> list[str]:
+    """Свои страницы клиента — по строке или через «;», как lines() на сайте."""
+    return [part.strip() for part in re.split(r"\n|;", str(value or "")) if part.strip()]
+
+
 def estimate(brief: dict, pricing: dict) -> dict | None:
     """Вилка цены (млн сум) и срок (недели) — та же формула, что estimate() на сайте."""
     kind = brief.get("type")
@@ -523,6 +528,12 @@ def estimate(brief: dict, pricing: dict) -> dict | None:
         lo += pricing["features"][key][0]
         hi += pricing["features"][key][1]
         wh += FEATURES[key]["w"]
+    # Страницы сверх базового набора типа — как на сайте: каждая добавляет mods.page и четверть недели
+    pages = brief.get("pages") if isinstance(brief.get("pages"), list) else TYPES[kind]["pages"]
+    extra_pages = max(0, len(pages) + len(_lines(brief.get("pagesExtra"))) - len(TYPES[kind]["pages"]))
+    lo += extra_pages * mods["page"][0]
+    hi += extra_pages * mods["page"][1]
+    wh += extra_pages * 0.25
     extra_langs = max(0, len(brief.get("langs") or ["ru"]) - 1)
     lo *= 1 + extra_langs * mods["lang"][0] / 100
     hi *= 1 + extra_langs * mods["lang"][1] / 100
@@ -767,8 +778,9 @@ def build_brief_router(cfg_admins: tuple[int, ...], storage: Storage, pricing: S
     router = Router()
     order_limit = RateLimiter(limit=3, window=3600)           # не больше трёх заявок из бота в час с одного чата
 
-    async def rate_now() -> Rate | None:
-        return await rates.usd() if rates is not None else None
+    async def rate_now(cur: str = "usd") -> Rate | None:
+        """Курс нужен только тем, кто смотрит цены в долларах: в сумах бот не ждёт NBU."""
+        return await rates.usd() if rates is not None and cur == "usd" else None
 
     async def show(message: Message, text: str, markup: InlineKeyboardMarkup | None, edit: bool) -> None:
         """Отвечает новым сообщением или правит то, на кнопку которого нажали."""
@@ -782,7 +794,7 @@ def build_brief_router(cfg_admins: tuple[int, ...], storage: Storage, pricing: S
 
     # ---------- тарифы ----------
     async def prices_view(chat_id: int, user: User | None) -> tuple[str, InlineKeyboardMarkup]:
-        lang, cur, data, rate = prefs.lang(chat_id, user), prefs.cur(chat_id), await pricing.fresh(), await rate_now()
+        lang, cur, data, rate = prefs.lang(chat_id, user), prefs.cur(chat_id), await pricing.fresh(), await rate_now(prefs.cur(chat_id))
         rows = [f"{k['icon']} {word(k['label'], lang)} — {money(*data['types'][key]['price'], lang, cur, rate, data)}, "
                 f"{weeks_text(*map(int, data['types'][key]['weeks']), lang)}" for key, k in TYPES.items()]
         text = t("prices", lang, brand=BRAND) + "\n\n" + "\n".join(rows)
@@ -797,7 +809,7 @@ def build_brief_router(cfg_admins: tuple[int, ...], storage: Storage, pricing: S
         return (t("btn_uzs", lang), f"cur:uzs:{view}") if cur == "usd" else (t("btn_usd", lang), f"cur:usd:{view}")
 
     async def tariff_view(chat_id: int, user: User | None, key: str) -> tuple[str, InlineKeyboardMarkup]:
-        lang, cur, data, rate = prefs.lang(chat_id, user), prefs.cur(chat_id), await pricing.fresh(), await rate_now()
+        lang, cur, data, rate = prefs.lang(chat_id, user), prefs.cur(chat_id), await pricing.fresh(), await rate_now(prefs.cur(chat_id))
         kind, price = TYPES[key], data["types"][key]
         n = len(kind["pages"])
         unit_ru, unit_uz, unit_en = kind_word(key, "unit")
@@ -959,7 +971,7 @@ def build_brief_router(cfg_admins: tuple[int, ...], storage: Storage, pricing: S
             await state.update_data(tg=(user.username or "") if user else "")
         data = await state.get_data()
         await state.set_state(STATES[step])
-        text, markup = step_view(step, data, prefs.lang(chat_id, user), prefs.cur(chat_id), await rate_now(), user)
+        text, markup = step_view(step, data, prefs.lang(chat_id, user), prefs.cur(chat_id), await rate_now(prefs.cur(chat_id)), user)
         if edit and isinstance(markup, InlineKeyboardMarkup):
             await show(message, text, markup, edit=True)
         else:
@@ -1074,7 +1086,7 @@ def build_brief_router(cfg_admins: tuple[int, ...], storage: Storage, pricing: S
 
     # ---------- итог и отправка ----------
     async def summary_view(chat_id: int, user: User | None, data: dict) -> tuple[str, InlineKeyboardMarkup]:
-        lang, cur, rate, prices = prefs.lang(chat_id, user), prefs.cur(chat_id), await rate_now(), await pricing.fresh()
+        lang, cur, rate, prices = prefs.lang(chat_id, user), prefs.cur(chat_id), await rate_now(prefs.cur(chat_id)), await pricing.fresh()
         is_bot = kind_of(data.get("type")) == "bot"
         est = estimate(data, prices)
         unset = t("not_set", lang)
@@ -1115,7 +1127,7 @@ def build_brief_router(cfg_admins: tuple[int, ...], storage: Storage, pricing: S
             return
         await callback.answer()
         data = await state.get_data()
-        prices, rate, cur = await pricing.fresh(), await rate_now(), prefs.cur(chat_id)
+        prices, rate, cur = await pricing.fresh(), await rate_now(prefs.cur(chat_id)), prefs.cur(chat_id)
         est = estimate(data, prices)
         number_, created = await storage.add_order(
             client_id=data["oid"], name=data.get("name", ""), phone=data.get("phone", ""), telegram=data.get("tg", ""),

@@ -18,6 +18,7 @@ from urllib.parse import unquote
 from aiohttp import web
 
 from app.config import Config
+from app.health import Health
 from app.news import NewsStore
 from app.rates import RateService
 from app import seo
@@ -245,7 +246,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
                bot_enabled: bool = False, studio: StudioContext | None = None,
                rates: RateService | None = None, on_site_changed: Callable[[], None] = lambda: None,
                on_admin_action: Callable[[str], None] = lambda text: None,
-               site: SiteContent | None = None) -> web.Application:
+               site: SiteContent | None = None, tasks: Health | None = None) -> web.Application:
     # Страница сайта: вёрстка из site/index.html, тексты и цены — последняя публикация из админки в базе.
     site = site or SiteContent(cfg.index_file, SiteStore(storage.db))
     order_limit = RateLimiter(limit=5, window=600)        # 5 заявок за 10 минут с одного адреса
@@ -343,6 +344,8 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
                 "site": live.source if live else "none"}
         if studio is not None:
             data["studio"] = "claude" if studio.claude else "offline"
+        if tasks is not None:                 # фоновые задачи: ok, stale (бот давно без связи) или down (остановилась)
+            data["tasks"] = tasks.snapshot()
         return web.json_response(data, headers={"Cache-Control": "no-store"})
 
     async def rate(request: web.Request) -> web.Response:

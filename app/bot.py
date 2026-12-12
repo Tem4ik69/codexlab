@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Callable
@@ -11,7 +13,8 @@ from aiogram import Bot, Dispatcher, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import (BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup,
+                           Message)
 
 from app.bot_state import ChatPrefsMiddleware, PgStateStorage
 from app.brief_bot import ChatPrefs, SitePricing, build_brief_router, main_menu, welcome_text
@@ -22,16 +25,24 @@ from app.rates import RateService
 from app.storage import Order, Storage
 from app.studio.pipeline import Studio
 from app.studio.store import StudioStore
+from app.tg_errors import chat_fault
 from app.user_bot import build_user_router
 
 log = logging.getLogger("site.bot")
 
-MAX_ATTEMPTS = 30            # после этого заявка остаётся в базе, но пересылать её перестаём
-RETRY_EVERY = 60             # секунд между повторными попытками
+MAX_ATTEMPTS = 30            # после этого заявка остаётся в базе, но пересылать её перестаём (вернуть — /resend)
+RETRY_EVERY = 60             # секунд между проходами доставки
+MAX_BACKOFF = 3600           # пауза после неудачи растёт вдвое (1, 2, 4… минуты), но не больше часа
 PURGE_EVERY = 3600           # секунд между проверками срока хранения заявок
 MAX_ALERTS = 50              # столько служебных уведомлений ждут, пока Telegram недоступен
 MESSAGE_LIMIT = 3900         # у Telegram предел 4096 знаков в сообщении
 TASHKENT = timezone(timedelta(hours=5))
+SORRY = {                                  # ответ человеку, если обработчик упал
+    "ru": "Что-то пошло не так. Попробуйте позже.",
+    "uz": "Nimadir xato ketdi. Keyinroq urinib ko‘ring.",
+    "en": "Something went wrong. Please try again later.",
+}
+ORDER_NUMBER = re.compile(r"[0-9]{1,9}")   # номер заявки в командах: только цифры ASCII, в пределах integer базы
 
 
 def _when(created_at: str) -> str:
@@ -78,6 +89,8 @@ class Notifier:
         self._cfg, self._storage, self._bot = cfg, storage, bot
         self._wake = asyncio.Event()
         self._alerts: deque[str] = deque(maxlen=MAX_ALERTS)
+        self._not_before: dict[int, float] = {}     # номер заявки → раньше этого времени не пробовать
+        self.clock: Callable[[], float] = time.monotonic
 
     def wake(self) -> None:
         self._wake.set()
@@ -109,7 +122,9 @@ class Notifier:
                 return
             self._alerts.popleft()
 
-    async def _send_to(self, chat_id: int, order: Order) -> bool:
+    async def _send_to(self, chat_id: int, order: Order) -> str:
+        """«ok» — доставлено; «chat» — отказ из-за чата (400/403), попытка считается; «down» — сбой связи
+        или Telegram (сеть, 5xx, 429): попытку не считаем, весь проход откладываем."""
         assert self._bot is not None
         header = order_header(order)
         try:
@@ -119,24 +134,46 @@ class Notifier:
                 await self._bot.send_message(chat_id, header)
                 file = BufferedInputFile(order.text.encode("utf-8"), filename=f"TZ-{order.number}.txt")
                 await self._bot.send_document(chat_id, file, caption=f"ТЗ к заявке № {order.number}")
-            return True
+            return "ok"
         except TelegramRetryAfter as exc:
             log.warning("Telegram просит подождать %s с; заявка %s уйдёт позже", exc.retry_after, order.number)
+            return "down"
         except TelegramAPIError as exc:
             log.warning("заявка %s не доставлена в чат %s: %s", order.number, chat_id, type(exc).__name__)
-        return False
+            return "chat" if chat_fault(exc) else "down"
+
+    def _backoff(self, attempts: int) -> float:
+        """Пауза перед следующей попыткой после attempts неудач: 1, 2, 4… минуты, не больше часа."""
+        return float(min(MAX_BACKOFF, RETRY_EVERY * 2 ** max(0, min(attempts - 1, 20))))
 
     async def deliver_pending(self) -> int:
         """Пробует переслать всё недоставленное. Возвращает число доставленных заявок."""
         if self._bot is None or not self._cfg.admin_chat_ids:
             return 0
         done = 0
+        now = self.clock()
         for order in await self._storage.pending(MAX_ATTEMPTS):
+            if self._not_before.get(order.number, 0.0) > now:
+                continue                      # после неудачи ждёт своей паузы
             results = [await self._send_to(chat_id, order) for chat_id in self._cfg.admin_chat_ids]
-            delivered = any(results)          # хватит одного администратора: заявка увидена
-            await self._storage.mark(order.number, delivered)
-            done += int(delivered)
+            if "ok" in results:               # хватит одного администратора: заявка увидена
+                await self._storage.mark(order.number, True)
+                self._not_before.pop(order.number, None)
+                done += 1
+            elif "down" in results:           # сбой связи — не вина заявки: попытку не считаем, проход прерываем
+                break
+            else:
+                await self._storage.mark(order.number, False)
+                self._not_before[order.number] = now + self._backoff(order.attempts + 1)
         return done
+
+    async def resend(self, number: int) -> bool:
+        """Вернуть заявку в доставку заново (кнопка «Переотправить» в /last). False — заявки нет или она доставлена."""
+        found = await self._storage.retry(number)
+        if found:
+            self._not_before.pop(number, None)
+            self.wake()
+        return found
 
     async def purge_expired(self) -> int:
         """Удаляет заявки старше срока хранения (ORDER_RETENTION_DAYS). Срок 0 — ничего не удаляет."""
@@ -174,7 +211,8 @@ class Notifier:
 def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = None, studio_store: StudioStore | None = None,
                      studio: Studio | None = None, wake_news: Callable[[], None] = lambda: None,
                      wake_worker: Callable[[], None] = lambda: None, rates: RateService | None = None,
-                     wake_orders: Callable[[], None] = lambda: None, site: SiteContent | None = None) -> Dispatcher:
+                     wake_orders: Callable[[], None] = lambda: None, site: SiteContent | None = None,
+                     notifier: Notifier | None = None) -> Dispatcher:
     router = Router()
     is_admin = lambda message: cfg.is_admin(message.chat.id, message.from_user.id if message.from_user else None)
     prefs = ChatPrefs(storage.db)             # язык и валюта, которые выбрал человек; переживают перезапуск
@@ -189,7 +227,7 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
                            if has_studio else "")
             await message.answer(
                 "Здравствуйте! Заявки с сайта приходят в этот чат.\n\n"
-                "/last — последние пять заявок\n/stats — воронка сайта за 7 и 30 дней\n/forget 12 — удалить заявку № 12 вместе с контактами клиента\n"
+                "/last — последние пять заявок\n/resend 12 — снова переслать недоставленную заявку № 12\n/stats — воронка сайта за 7 и 30 дней\n/forget 12 — удалить заявку № 12 вместе с контактами клиента\n"
                 "/post Заголовок + текст — разослать новость подписчикам\n/subscribers — сколько подписчиков\n"
                 + studio_help
                 + "/prices — тарифы, /brief — конструктор ТЗ: так их видят клиенты"
@@ -222,12 +260,47 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
         if not orders:
             await message.answer("Заявок пока нет.")
             return
-        rows = []
+        rows, buttons = [], []
         for order in orders:
             contact = order.phone or (f"@{order.telegram}" if order.telegram else "без контакта")
             mark = "" if order.delivered else " (не доставлена)"
             rows.append(f"№ {order.number}{mark} · {_when(order.created_at)}\n{order.project} · {order.name} · {contact}")
-        await message.answer("\n\n".join(rows))
+            if not order.delivered:
+                buttons.append([InlineKeyboardButton(text=f"Переотправить № {order.number}",
+                                                     callback_data=f"resend:{order.number}")])
+        await message.answer("\n\n".join(rows), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None)
+
+    async def resend(number: int) -> bool:
+        if notifier is not None:
+            return await notifier.resend(number)
+        found = await storage.retry(number)
+        if found:
+            wake_orders()
+        return found
+
+    @router.callback_query(lambda call: (call.data or "").startswith("resend:"))
+    async def resend_button(call: CallbackQuery) -> None:
+        chat_id = call.message.chat.id if call.message else call.from_user.id
+        if not cfg.is_admin(chat_id, call.from_user.id):
+            await call.answer()
+            return
+        arg = (call.data or "").split(":", 1)[1]
+        if not ORDER_NUMBER.fullmatch(arg):
+            await call.answer()
+            return
+        found = await resend(int(arg))
+        await call.answer(f"Заявка № {arg} снова в очереди." if found else f"Заявка № {arg} уже доставлена или удалена.")
+
+    @router.message(Command("resend"))
+    async def resend_command(message: Message, command: CommandObject) -> None:
+        if not is_admin(message):
+            return
+        arg = (command.args or "").strip()
+        if not ORDER_NUMBER.fullmatch(arg):
+            await message.answer("Напишите номер заявки: /resend 12")
+            return
+        found = await resend(int(arg))
+        await message.answer(f"Заявка № {arg} снова в очереди." if found else f"Заявка № {arg} уже доставлена или удалена.")
 
     @router.message(Command("stats"))
     async def stats(message: Message) -> None:
@@ -242,7 +315,7 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
         if not is_admin(message):
             return
         arg = (command.args or "").strip()
-        if not arg.isdigit():
+        if not ORDER_NUMBER.fullmatch(arg):     # isdigit() пропускал «²» и числа больше, чем помещается в базе
             await message.answer("Напишите номер заявки: /forget 12")
             return
         removed = await storage.forget(int(arg))
@@ -250,6 +323,24 @@ def build_dispatcher(cfg: Config, storage: Storage, *, news: NewsStore | None = 
 
     # Шаг разговора (конструктор ТЗ, заказ сайта) и язык с валютой — в базе: релиз не обрывает клиента на полпути
     dispatcher = Dispatcher(storage=PgStateStorage(storage.db))
+
+    @dispatcher.errors()
+    async def on_error(event: ErrorEvent, bot: Bot) -> bool:
+        """Любая ошибка обработчика: в журнал, человеку — «попробуйте позже», а не тишина."""
+        log.error("бот: ошибка при обработке сообщения", exc_info=event.exception)
+        update = event.update
+        call = update.callback_query
+        user = update.message.from_user if update.message else (call.from_user if call else None)
+        chat = update.message.chat if update.message else (call.message.chat if call and call.message else None)
+        try:
+            if call is not None:
+                await call.answer()
+            if chat is not None:
+                await bot.send_message(chat.id, SORRY.get(prefs.lang(chat.id, user), SORRY["ru"]))
+        except Exception as exc:              # Telegram недоступен — ответить некому, ошибка уже в журнале
+            log.warning("бот: не удалось ответить после ошибки (%s)", type(exc).__name__)
+        return True
+
     dispatcher.update.outer_middleware(ChatPrefsMiddleware(prefs))
     dispatcher.include_router(router)
     # Тарифы и конструктор ТЗ — раньше студии: их состояния и /cancel должны срабатывать первыми

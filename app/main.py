@@ -20,6 +20,7 @@ from psycopg_pool import PoolTimeout
 from app.bot import Notifier, build_dispatcher
 from app.config import Config, ConfigError
 from app.db import Database, Listener
+from app.health import Health, watch_bot
 from app.indexnow import IndexNow
 from app.news import Broadcaster, NewsStore
 from app.rates import RateService
@@ -98,8 +99,10 @@ async def serve(cfg: Config, db: Database) -> None:
             log.info("студия: %s", f"агенты думают через {cfg.studio_model}" if cfg.claude_enabled
                      else "офлайн-режим (нет ANTHROPIC_API_KEY): сайты собираются без нейросети")
     indexnow = IndexNow(cfg, site=site)   # сообщать Bing и Яндексу о новой версии сайта
+    health = Health()                     # живы ли фоновые задачи и бот — в /api/health
     app = create_app(cfg, storage, on_new_order=notifier.wake if background else emit("order"), bot_enabled=bot is not None,
-                     studio=studio_ctx, rates=rates, on_site_changed=indexnow.wake, on_admin_action=notifier.alert, site=site)
+                     studio=studio_ctx, rates=rates, on_site_changed=indexnow.wake, on_admin_action=notifier.alert, site=site,
+                     tasks=health if background else None)
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -125,20 +128,23 @@ async def serve(cfg: Config, db: Database) -> None:
 
     tasks: list[asyncio.Task[object]] = []
     dispatcher = None
+    # Фоновое — через health.watch: упавшая задача пишет ошибку в журнал и видна в /api/health как «down»
     if background:
-        tasks += [asyncio.create_task(notifier.run(stop)), asyncio.create_task(broadcaster.run(stop)),
-                  asyncio.create_task(indexnow.run(stop))]
+        tasks += [health.watch("orders", notifier.run(stop)), health.watch("news", broadcaster.run(stop)),
+                  health.watch("indexnow", indexnow.run(stop))]
         if worker is not None:
-            tasks.append(asyncio.create_task(worker.run(stop)))
+            tasks.append(health.watch("studio", worker.run(stop)))
     if cfg.role == "admin":                  # заявки и правки, принятые машиной сайта, — сразу в работу
         handlers = {"order": notifier.wake, "studio": worker.wake if worker else (lambda: None)}
-        tasks.append(asyncio.create_task(Listener(cfg.database_url, handlers).run(stop)))
+        tasks.append(health.watch("listener", Listener(cfg.database_url, handlers).run(stop)))
     if bot is not None:
         dispatcher = build_dispatcher(cfg, storage, news=news, studio_store=studio_store, studio=studio,
                                       wake_news=broadcaster.wake, wake_worker=worker.wake if worker else (lambda: None),
-                                      rates=rates, wake_orders=notifier.wake, site=site)
+                                      rates=rates, wake_orders=notifier.wake, site=site,
+                                      notifier=notifier)
         await set_commands(bot, studio=studio_store is not None)
-        tasks.append(asyncio.create_task(dispatcher.start_polling(bot, handle_signals=False)))
+        tasks.append(health.watch("polling", dispatcher.start_polling(bot, handle_signals=False)))
+        tasks.append(health.watch("bot", watch_bot(bot, health, stop)))
 
     try:
         await stop.wait()

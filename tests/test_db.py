@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import psycopg
+
 from app.db import MIGRATIONS, Database, utc_now
 from app.import_sqlite import ImportRefused, import_folder
 from app.news import NewsStore
@@ -116,6 +118,16 @@ class SchemaCase(unittest.IsolatedAsyncioTestCase):
         versions = await db.run(lambda conn: [row["version"] for row in conn.execute(
             "SELECT version FROM schema_migrations ORDER BY version")])
         self.assertEqual(versions, [version for version, _ in MIGRATIONS])
+
+    async def test_pool_survives_database_restart(self) -> None:
+        db = await database_for(self)
+        await db.run(lambda conn: conn.execute("SELECT 1"))            # соединение лежит в пуле
+        killer = psycopg.connect(test_url(), autocommit=True)
+        self.addCleanup(killer.close)
+        killer.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                       "WHERE application_name = 'codexlab' AND pid <> pg_backend_pid()")  # как перезапуск PostgreSQL
+        row = await db.run(lambda conn: conn.execute("SELECT 1 AS one").fetchone())
+        self.assertEqual(row, {"one": 1})                                 # пул проверил и заменил оборванное
 
     async def test_busy_table_retries_and_then_gives_up(self) -> None:
         """Шаг схемы ждёт чужую блокировку таблицы не дольше lock_timeout, откатывается и повторяется:

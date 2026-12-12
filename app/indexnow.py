@@ -15,6 +15,7 @@ import logging
 import re
 import time
 from pathlib import Path
+from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -101,11 +102,22 @@ class IndexNow:
         await self._wait(stop, self.start_delay)
         published = self._wake.is_set()
         self._wake.clear()
-        if not stop.is_set() and (published or await self._fresh()):
-            await self.submit()
+        if not stop.is_set():
+            await self._guarded(lambda: self._first(published))
         while not stop.is_set():
             await self._wait(stop, None)
             if stop.is_set():
                 return
             self._wake.clear()
+            await self._guarded(self.submit)
+
+    async def _first(self, published: bool) -> None:
+        if published or await self._fresh():
             await self.submit()
+
+    async def _guarded(self, step: Callable[[], Awaitable[object]]) -> None:
+        """Сбой (база недоступна, страница не читается) — в журнал, а задача ждёт следующей публикации."""
+        try:
+            await step()
+        except Exception:
+            log.exception("IndexNow: сбой при отправке адресов")

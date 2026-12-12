@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, Telegra
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.db import Conn, PgStore, utc_now
+from app.tg_errors import chat_fault
 
 log = logging.getLogger("site.news")
 
@@ -135,6 +136,10 @@ def news_markup(news: News) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Подробнее", url=news.url)]])
 
 
+class TelegramDown(Exception):
+    """Нет связи с Telegram (сеть, 5xx, долгое «подождите»): проход рассылки прерывается до следующего круга."""
+
+
 class Broadcaster:
     """Рассылает выпуски подписчикам. Заблокировавших бота отписывает, на «подождите» от Telegram — ждёт."""
 
@@ -146,6 +151,8 @@ class Broadcaster:
         self._wake.set()
 
     async def _send(self, chat_id: int, news: News) -> bool:
+        """True — доставлено, False — отказ из-за чата (400/403). Сбой сети или Telegram — TelegramDown:
+        подписчика не помечаем, проход прерывается и повторится позже."""
         assert self._bot is not None
         for _ in range(3):
             try:
@@ -162,23 +169,29 @@ class Broadcaster:
                 return False
             except TelegramAPIError as exc:
                 log.warning("выпуск %s не доставлен в чат %s: %s", news.id, chat_id, type(exc).__name__)
-                return False
-        return False
+                if chat_fault(exc):
+                    return False
+                raise TelegramDown() from exc
+        raise TelegramDown()                       # трижды «подождите» — Telegram перегружен, продолжим позже
 
     async def deliver_pending(self) -> int:
-        """Отправляет все незаконченные выпуски. Возвращает число доставленных сообщений."""
+        """Отправляет все незаконченные выпуски. Возвращает число доставленных сообщений.
+        Сбой связи с Telegram прерывает проход: оставшиеся подписчики получат выпуск на следующем круге."""
         if self._bot is None:
             return 0
         done = 0
-        for news in await self._store.sending():
-            while chat_ids := await self._store.recipients(news.id):
-                for chat_id in chat_ids:
-                    ok = await self._send(chat_id, news)
-                    await self._store.record(news.id, chat_id, ok)
-                    done += int(ok)
-                    if self._pause:
-                        await asyncio.sleep(self._pause)
-            await self._store.finish(news.id)
+        try:
+            for news in await self._store.sending():
+                while chat_ids := await self._store.recipients(news.id):
+                    for chat_id in chat_ids:
+                        ok = await self._send(chat_id, news)
+                        await self._store.record(news.id, chat_id, ok)
+                        done += int(ok)
+                        if self._pause:
+                            await asyncio.sleep(self._pause)
+                await self._store.finish(news.id)
+        except TelegramDown:
+            log.warning("рассылка прервана: нет связи с Telegram, продолжим через минуту")
         return done
 
     async def run(self, stop: asyncio.Event) -> None:
