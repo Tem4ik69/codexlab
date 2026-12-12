@@ -111,6 +111,16 @@ class RoutesCase(unittest.IsolatedAsyncioTestCase):
             return any((want is None or want == method) and any(path.startswith(p[:-1]) if p.endswith("*") else path == p
                                                                  for p in paths) for want, paths in rules)
 
+        # Новая админка (этап 3): страница и её API уходят на машину админки уже сейчас, до кода
+        for method, path in (("GET", "/admin"), ("GET", "/admin/"), ("GET", "/admin/assets/app.js"),
+                             ("GET", "/api/admin/site-data"), ("PUT", "/api/admin/site-data"),
+                             ("GET", "/api/admin/publications")):
+            with self.subTest(future=path):
+                self.assertTrue(to_admin(method, path))
+        for path in ("/administrator", "/admins", "/"):                        # похожие адреса остаются сайту
+            with self.subTest(stays_on_web=path):
+                self.assertFalse(to_admin("GET", path))
+
         for role, expected in (("admin", True), ("web", False)):
             for route in self.app(role).router.routes():
                 path = route.resource.canonical if route.resource else ""
