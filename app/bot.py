@@ -180,7 +180,7 @@ class Notifier:
         """Во время наплыва — одна сводка раз в DIGEST_EVERY: сколько новых заявок, без контактов."""
         if now - self._digest_at < self._digest_every:
             return
-        numbers = await self._storage.pending_numbers()
+        numbers = await self._storage.pending_numbers(MAX_ATTEMPTS)
         if not numbers:
             return
         text = (f"📈 Наплыв заявок с сайта: {len(numbers)} новых (№ {numbers[0]}–{numbers[-1]}). Возможно, бот.\n"

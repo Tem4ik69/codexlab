@@ -1,6 +1,7 @@
 """HTTP-часть студии: сайты клиентов, заявки с них, страница совета агентов и служебное API."""
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -110,7 +111,8 @@ def project_payload(p: Project, public: bool = False) -> dict[str, Any]:
 def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, news: NewsStore | None,
                  check_admin: Callable[[web.Request], Awaitable[web.Response | None]], client_ip: Callable[[web.Request], str],
                  limiter: Callable[[int, float], Any], wake_worker: Callable[[], None], wake_news: Callable[[], None],
-                 on_admin_action: Callable[[str], None] = lambda text: None, public: bool = True, admin: bool = True) -> None:
+                 on_admin_action: Callable[[str], None] = lambda text: None, public: bool = True, admin: bool = True,
+                 read_timeout: float = 15.0) -> None:
     """Адреса студии. public — для посетителей (сайты клиентов, заявки с них, страница проекта по ссылке, новости),
     admin — совет агентов и служебное API по паролю. На двух машинах первые — на машине сайта, вторые — админки."""
     lead_limit = limiter(5, 600)              # 5 заявок за 10 минут с одного адреса на сайты клиентов
@@ -155,21 +157,24 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         if lead_limit.blocked(ip):
             return _error(429, "Слишком много заявок. Попробуйте позже.")
         if site_limit.blocked(slug):
-            log.warning("заявки на сайт %s: лимит %s в час набран, новые отклоняются", slug, site_limit.limit)
-            if not site_alerts.blocked(slug):
+            if not site_alerts.blocked(slug):         # в журнал и админу — раз в час на сайт, не на каждый запрос
                 site_alerts.hit(slug)
+                log.warning("заявки на сайт %s: лимит %s в час набран, новые отклоняются", slug, site_limit.limit)
                 on_admin_action(f"⚠️ Сайт клиента {slug}: {site_limit.limit} заявок за час, новые отклоняются до конца часа.\n"
                                 "Похоже на бота. Посетителям форма предлагает написать владельцу напрямую.")
             return _error(429, "Слишком много заявок. Попробуйте позже.")
         # Места занимаются сразу, до первого await: одновременные запросы не проскочат лимит разом.
-        lead_limit.hit(ip)
-        site_limit.hit(slug)
+        ip_stamp, site_stamp = lead_limit.hit(ip), site_limit.hit(slug)
         keep_ip = keep_site = False
         try:
             project = await store.by_slug(slug)
             if project is None or not project.version:
                 return _error(404, "Сайт не найден.")
-            raw = await _read_limited(request, 8 * 1024)
+            try:
+                async with asyncio.timeout(read_timeout):  # медленная отправка не держит место в лимитах дольше
+                    raw = await _read_limited(request, 8 * 1024)
+            except TimeoutError:
+                return _error(408, "Заявка отправлялась слишком долго.")
             if raw is None:
                 return _error(413, "Заявка слишком большая.")
             try:
@@ -190,9 +195,9 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
             return web.json_response({"ok": True})
         finally:
             if not keep_site:
-                site_limit.undo(slug)
+                site_limit.undo(slug, site_stamp)
             if not keep_ip:
-                lead_limit.undo(ip)
+                lead_limit.undo(ip, ip_stamp)
 
     # ---------- страница совета ----------
     async def council_page(request: web.Request) -> web.StreamResponse:

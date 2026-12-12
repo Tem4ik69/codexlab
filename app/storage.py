@@ -75,10 +75,18 @@ class Storage(PgStore):
             return int(row["n"]) if row else 0
         return await self._run(work)
 
-    async def pending_numbers(self) -> list[int]:
-        """Номера всех недоставленных заявок, по порядку."""
+    async def max_number(self) -> int:
+        """Номер последней заявки (0 — заявок нет)."""
+        def work(conn: Conn) -> int:
+            row = conn.execute("SELECT coalesce(max(number), 0) AS n FROM orders").fetchone()
+            return int(row["n"]) if row else 0
+        return await self._run(work)
+
+    async def pending_numbers(self, max_attempts: int) -> list[int]:
+        """Номера недоставленных заявок, по порядку. Те, что исчерпали попытки, ждут «Переотправить» — их нет."""
         def work(conn: Conn) -> list[int]:
-            rows = conn.execute("SELECT number FROM orders WHERE delivered = 0 ORDER BY number").fetchall()
+            rows = conn.execute("SELECT number FROM orders WHERE delivered = 0 AND attempts < %s ORDER BY number",
+                                (max_attempts,)).fetchall()
             return [int(r["number"]) for r in rows]
         return await self._run(work)
 

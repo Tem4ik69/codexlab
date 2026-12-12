@@ -1,6 +1,7 @@
 """HTTP-часть: сайт, приём заявок, публикация текстов и цен сайта из админки (они хранятся в базе)."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -34,6 +35,7 @@ log = logging.getLogger("site.web")
 MAX_ORDER_BYTES = 64 * 1024
 MAX_PUBLISH_BYTES = 12 * 1024 * 1024
 MAX_TEXT_CHARS = 20_000
+READ_TIMEOUT = 15.0        # секунд на тело заявки: медленная отправка не держит место в лимитах дольше
 BRAND_FILE = re.compile(r"[a-z0-9-]{1,40}\.(png|svg|ico)")    # файлы site/brand, которые сервер отдаёт как есть
 # Файлы подтверждения прав на сайт в корне сайта: Google Search Console, Яндекс Вебмастер, Bing и ключ IndexNow
 VERIFY_FILE = r"(?:google[0-9a-f]{16}\.html|yandex_[0-9a-f]{16}\.html|BingSiteAuth\.xml|[0-9a-f]{32}\.txt)"
@@ -127,17 +129,23 @@ class RateLimiter:
     def count(self, key: str) -> int:
         return len(self._trim(key))
 
-    def undo(self, key: str) -> None:
-        """Вернуть место, занятое hit(): запрос, ради которого его заняли, отклонён."""
+    def undo(self, key: str, stamp: float) -> None:
+        """Вернуть место, занятое hit() (stamp — её ответ): запрос, ради которого его заняли, отклонён.
+        Снимается именно эта отметка; если она уже ушла из окна — ничего: чужие отметки не трогаем."""
         hits = self._hits.get(key)
         if hits:
-            hits.pop()
+            try:
+                hits.remove(stamp)
+            except ValueError:
+                pass
 
-    def hit(self, key: str) -> None:
-        self._trim(key).append(self._clock())
+    def hit(self, key: str) -> float:
+        stamp = self._clock()
+        self._trim(key).append(stamp)
         if len(self._hits) > 10_000:                      # не даём словарю расти бесконечно
             for stale in [k for k, v in self._hits.items() if not v]:
                 del self._hits[stale]
+        return stamp
 
 
 async def _read_limited(request: web.Request, limit: int) -> bytes | None:
@@ -233,7 +241,8 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
                rates: RateService | None = None, on_site_changed: Callable[[], None] = lambda: None,
                on_admin_action: Callable[[str], None] = lambda text: None,
                site: SiteContent | None = None, tasks: Health | None = None,
-               order_per_ip: int = ORDER_PER_IP, order_hard: int = ORDER_HARD) -> web.Application:
+               order_per_ip: int = ORDER_PER_IP, order_hard: int = ORDER_HARD,
+               read_timeout: float = READ_TIMEOUT) -> web.Application:
     # Страница сайта: вёрстка из site/index.html, тексты и цены — последняя публикация из админки в базе.
     site = site or SiteContent(cfg.index_file, SiteStore(storage.db))
     order_limit = RateLimiter(limit=order_per_ip, window=600)  # с одного адреса за 10 минут (и попаданий в ловушку)
@@ -244,7 +253,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
     order_total = RateLimiter(limit=order_hard, window=3600)
     order_closed_alert = RateLimiter(limit=1, window=3600)  # о закрытом приёме — одно сообщение в час
     trap_log = RateLimiter(limit=1, window=600)            # о ловушке — в журнал не чаще раза в 10 минут
-    trapped = {"count": 0, "last_number": 0}
+    trapped = {"count": 0, "last_number": 0, "loaded": False}
     auth_fails = RateLimiter(limit=5, window=900)         # 5 неверных паролей за 15 минут
     auth_total = RateLimiter(limit=30, window=3600)       # и не больше 30 в час со всех адресов: адрес можно подделать
     auth_alerts = RateLimiter(limit=10, window=3600)      # о неверном пароле — не больше 10 сообщений в час, чтобы не засыпать чат
@@ -379,9 +388,16 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
             return _json_error(401, "Неверный пароль.")
         return None
 
-    def fake_number() -> int:
-        """Номер для ответа ловушке: правдоподобный, но не номер настоящей заявки."""
-        return trapped["last_number"] + random.randint(1, 3) if trapped["last_number"] else random.randint(100, 999)
+    async def fake_number() -> int:
+        """Номер для ответа ловушке: правдоподобный (чуть больше последнего настоящего), но не номер настоящей заявки.
+        Последний номер берётся из базы один раз, дальше — из ответов на настоящие заявки."""
+        if not trapped["loaded"]:
+            try:
+                trapped["last_number"] = max(trapped["last_number"], await storage.max_number())
+                trapped["loaded"] = True
+            except Exception:                     # база недоступна — ловушке хватит и примерного номера
+                log.warning("ловушка: не удалось узнать последний номер заявки", exc_info=True)
+        return trapped["last_number"] + random.randint(1, 3)
 
     async def order(request: web.Request) -> web.Response:
         ip = client_ip(request, cfg.trust_proxy, cfg.trusted_proxies)
@@ -389,21 +405,25 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         # прошли бы проверку все разом. Отклонённый запрос место возвращает (undo).
         if order_limit.blocked(ip):
             return _json_error(429, "Слишком много заявок. Попробуйте позже.")
-        order_limit.hit(ip)
+        ip_stamp = order_limit.hit(ip)
         if order_total.blocked("all"):
-            order_limit.undo(ip)
+            order_limit.undo(ip, ip_stamp)
             if not order_closed_alert.blocked("all"):
                 order_closed_alert.hit("all")
                 log.warning("приём заявок закрыт: %s новых заявок за час", order_total.count("all"))
                 on_admin_action(f"🚨 Приём заявок с сайта закрыт: {order_total.limit} новых заявок за час.\n"
                                 "Похоже на бота. Откроется, когда поток спадёт. Клиенты видят просьбу попробовать позже или написать вам.")
             return _json_error(429, "Приём временно перегружен. Попробуйте позже или напишите нам.")
-        order_total.hit("all")
+        total_stamp = order_total.hit("all")
         keep_ip = keep_total = False
         try:
             if (request.content_length or 0) > MAX_ORDER_BYTES:
                 return _json_error(413, "Заявка слишком большая.")
-            raw = await _read_limited(request, MAX_ORDER_BYTES)
+            try:
+                async with asyncio.timeout(read_timeout):
+                    raw = await _read_limited(request, MAX_ORDER_BYTES)
+            except TimeoutError:
+                return _json_error(408, "Заявка отправлялась слишком долго.")
             if raw is None:
                 return _json_error(413, "Заявка слишком большая.")
             try:
@@ -419,7 +439,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
                     trap_log.hit("all")
                     log.info("заявка с заполненной ловушкой отброшена, сеть %s; всего с запуска: %s",
                              _network(ip), trapped["count"])
-                return web.json_response({"ok": True, "number": fake_number()})
+                return web.json_response({"ok": True, "number": await fake_number()})
 
             brief = data["brief"]
             client_id = data.get("id") if isinstance(data.get("id"), str) else ""
@@ -451,9 +471,9 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
             return web.json_response({"ok": True, "number": number})
         finally:
             if not keep_total:
-                order_total.undo("all")
+                order_total.undo("all", total_stamp)
             if not keep_ip:
-                order_limit.undo(ip)
+                order_limit.undo(ip, ip_stamp)
 
     async def event(request: web.Request) -> web.Response:
         """Счётчик воронки. Хранится только число событий за день: ни адреса, ни устройства не записываются."""
@@ -530,7 +550,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
     if studio is not None:
         setup_studio(app, store=studio.store, studio=studio.studio, news=studio.news,
                      check_admin=check_admin, client_ip=lambda request: client_ip(request, cfg.trust_proxy, cfg.trusted_proxies),
-                     limiter=lambda limit, window: RateLimiter(limit, window), wake_worker=studio.wake_worker,
+                     limiter=lambda limit, window: RateLimiter(limit, window), read_timeout=read_timeout, wake_worker=studio.wake_worker,
                      wake_news=studio.wake_news, on_admin_action=on_admin_action, public=public, admin=admin)
     return app
 
