@@ -68,7 +68,9 @@ class PhoneAndArgsCase(unittest.TestCase):
         only_building = forgotten_text("номеру чата", Forgotten(building=["cafe"]))
         self.assertIn("повторите команду", only_building)
         self.assertNotIn("— .", only_building)                            # без пустого списка удалённого
-        self.assertIn("копятся", forgotten_text("номеру чата", Forgotten(projects=1)))   # форма сайта продолжит принимать
+        self.assertIn("копятся", forgotten_text("номеру чата", Forgotten(projects=1, chats_cleared=1)))   # форма сайта
+        self.assertNotIn("копятся", forgotten_text("номеру чата", Forgotten(projects=1, building=["cafe"])))   # чат остался
+        self.assertNotIn("номер чата", forgotten_text("телефону", Forgotten(projects=1, building=["cafe"])))
 
 
 class LeadRetentionConfigCase(unittest.TestCase):
@@ -145,10 +147,11 @@ class PrivacyCase(unittest.IsolatedAsyncioTestCase):
             "INSERT INTO bot_states (key, chat_id, state, data, updated_at) VALUES "
             "('b:1:1', 1, 'Brief:phone', '{\"phone\": \"+998 (90) 123-45-67\"}', %s), "
             "('b:2:2', 2, 'Brief:phone', '{\"phone\": \"+998 91 000 00 00\"}', %s), "
-            "('b:3:3', 3, 'Brief:type', '{}', %s)", (now, now, now)))
+            "('b:3:3', 3, 'Brief:type', '{}', %s), "
+            "('u:4:4', 4, 'Order:confirm', '{\"contacts\": {\"phone\": \"901234567\"}}', %s)", (now, now, now, now)))
         running = await self.studio.create_project(BRIEF, "running", chat_id=9)    # в очереди у сборщика
         result = await self.privacy.forget_phone("90 123 45 67")
-        self.assertEqual((result.bot_rows, result.projects, result.building), (1, 1, ["running"]))
+        self.assertEqual((result.bot_rows, result.projects, result.building), (2, 1, ["running"]))
         self.assertEqual(await self.count("SELECT COUNT(*) AS n FROM bot_states"), 2)
         self.assertEqual(json.loads((await self.project_row(running.id))["brief_json"])["contacts"]["phone"], "")
 

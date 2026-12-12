@@ -57,6 +57,7 @@ class Forgotten:
     subscribers: int = 0
     bot_rows: int = 0
     slugs: list[str] = field(default_factory=list)
+    chats_cleared: int = 0                                # у скольких проектов стёрт номер чата клиента
     building: list[str] = field(default_factory=list)    # проект ещё собирается: номер чата остался, повторить позже
 
     @property
@@ -100,6 +101,7 @@ def _anonymize_projects(conn: Conn, rows: list[dict[str, Any]], result: Forgotte
         conn.execute("UPDATE projects SET brief_json = %s, spec_json = %s, chat_id = CASE WHEN %s THEN 0 ELSE chat_id END "
                      "WHERE id = %s", (brief, spec, clear_chat, row["id"]))
         result.projects += 1
+        result.chats_cleared += int(clear_chat)
         if row["version"] and (brief_changed or spec_changed):
             result.slugs.append(row["slug"])
 
@@ -118,12 +120,18 @@ class PrivacyStore(PgStore):
             result.leads = conn.execute(
                 f"DELETE FROM leads WHERE {_SQL_PHONE_KEY.format(col='phone')} = %s", (key,)).rowcount
             # Незаконченный разговор с ботом (конструктор ТЗ), где человек уже назвал этот телефон
-            state_phone = _SQL_PHONE_KEY.format(col="coalesce(data->>'phone', '')")
-            result.bot_rows = conn.execute(f"DELETE FROM bot_states WHERE {state_phone} = %s", (key,)).rowcount
+            # (конструктор ТЗ — data.phone, заказ сайта в студии — data.contacts.phone)
+            brief_state = _SQL_PHONE_KEY.format(col="coalesce(data->>'phone', '')")
+            order_state = _SQL_PHONE_KEY.format(col="coalesce(data #>> '{contacts,phone}', '')")
+            result.bot_rows = conn.execute(f"DELETE FROM bot_states WHERE {brief_state} = %s OR {order_state} = %s",
+                                           (key, key)).rowcount
             # Ключ «phone» есть почти в каждом брифе (часто пустой): отбираем по нему в SQL, блокируем только найденные.
             # FOR NO KEY UPDATE — ключ не меняется, поэтому вставка leads с машины сайта не ждёт.
-            brief_phone = _SQL_PHONE_KEY.format(col="coalesce(brief_json::jsonb #>> '{contacts,phone}', '')")
-            spec_phone = _SQL_PHONE_KEY.format(col="coalesce(spec_json::jsonb #>> '{contacts,phone}', '')")
+            # IS JSON OBJECT (PostgreSQL 16+): одна испорченная строка не роняет весь /forget
+            brief_phone = _SQL_PHONE_KEY.format(
+                col="coalesce(CASE WHEN brief_json IS JSON OBJECT THEN brief_json::jsonb #>> '{contacts,phone}' END, '')")
+            spec_phone = _SQL_PHONE_KEY.format(
+                col="coalesce(CASE WHEN spec_json IS JSON OBJECT THEN spec_json::jsonb #>> '{contacts,phone}' END, '')")
             rows = conn.execute(f"SELECT {_PROJECT_COLUMNS} FROM projects WHERE {brief_phone} = %s OR {spec_phone} = %s "
                                 "ORDER BY id FOR NO KEY UPDATE", (key, key)).fetchall()
             _anonymize_projects(conn, rows, result, drop_chat=False)
