@@ -188,7 +188,7 @@ def main() -> None:
         sys.exit(f"Ошибка в настройках (.env): {exc}")
     if not cfg.database_url:
         sys.exit("Ошибка в настройках (.env): не задан DATABASE_URL — адрес базы PostgreSQL, например "
-                 "postgresql://codexlab:пароль@localhost:5432/codexlab. Как завести базу — README, шаг 2.")
+                 "postgresql://codexlab:пароль@localhost:5432/codexlab. На машинах адрес пишет релиз; на своём компьютере — README, «Проверки для разработчика».")
     try:
         asyncio.run(run(cfg))
     except KeyboardInterrupt:
