@@ -412,6 +412,12 @@ class ChatPrefs:
         self._prefs.setdefault(chat_id, {}).update(values)
         self._dirty.add(chat_id)
 
+    def forget(self, chat_id: int) -> None:
+        """Забыть выбор чата и в памяти (/forget чат): строку в chat_prefs удаляет app/privacy.py."""
+        self._prefs.pop(chat_id, None)
+        self._loaded.discard(chat_id)
+        self._dirty.discard(chat_id)
+
     async def load(self, chat_id: int) -> None:
         """Выбор чата из базы — один раз за жизнь процесса; дальше — из памяти."""
         if self._db is None or chat_id in self._loaded:
