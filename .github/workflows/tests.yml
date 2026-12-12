@@ -2,8 +2,13 @@
 # Репозиторий публичный: журналы видят все, поэтому в проверках только придуманные данные, без ключей и паролей.
 name: tests
 
+# push — только в main: на этом коммите кнопка релиза проверяет, что тесты прошли (release.yml). Ветки
+# проверяются в PR — ровно одной проверкой unit и одной tests. Раньше они шли и на push ветки, а в PR
+# пропускались: пропущенная проверка для GitHub — пройденная, и правило «merge только при зелёных
+# проверках» видело бы рядом с красной unit (push) серую unit (pull_request).
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -14,9 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Без базы: логика, вёрстка, SEO, скрипты выкладки — быстрый ответ на каждый push
+  # Без базы: логика, вёрстка, SEO, скрипты выкладки — быстрый ответ
   unit:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -49,8 +53,6 @@ jobs:
 
   # С базой: хранилища, сервер, роли машин, студия — на настоящем PostgreSQL; и образ Docker
   tests:
-    # PR из ветки этого же репозитория уже проверен по push — второй раз не гоняем; PR из чужой копии — проверяем
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
