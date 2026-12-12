@@ -40,21 +40,45 @@ async def _read_limited(request: web.Request, limit: int) -> bytes | None:
     return b"".join(chunks)
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _same_host(scheme: str, netloc: str, host: str) -> bool:
+    """Адрес из Origin/Referer (scheme://netloc) указывает на этот сервер (Host). Порт по умолчанию для схемы
+    равен отсутствующему: https://codexlab.uz и Host codexlab.uz:443 — один адрес."""
+    if scheme not in DEFAULT_PORTS:
+        return False
+    try:
+        theirs, ours = urlsplit(f"//{netloc}"), urlsplit(f"//{host}")
+        their_port, our_port = theirs.port or DEFAULT_PORTS[scheme], ours.port or DEFAULT_PORTS[scheme]
+    except ValueError:                        # порт не число или вне диапазона
+        return False
+    return bool(theirs.hostname) and theirs.hostname == ours.hostname and their_port == our_port
+
+
 def from_site_page(request: web.Request, slug: str) -> bool:
     """Заявка пришла со страницы этого сайта клиента на нашем же адресе.
 
-    Форма сайта шлёт заявку fetch-ом с той же страницы (/sites/<slug>/), а браузер к POST всегда добавляет Origin;
-    при нашей Referrer-Policy (strict-origin-when-cross-origin) на тот же адрес идёт и полный Referer. Origin обязателен
-    и должен совпадать с адресом сервера; Referer, если он есть, должен вести на страницу этого же сайта.
-    Отсекает отправку чужими страницами и простые скрипты; заголовки подделываемы, поэтому это не замена лимитам."""
+    Форма сайта шлёт заявку fetch-ом с той же страницы (/sites/<slug>/), а браузер к POST добавляет Origin;
+    при нашей Referrer-Policy (strict-origin-when-cross-origin) на тот же адрес идёт и полный Referer.
+    Origin должен совпадать с адресом сервера (Host: Caddy передаёт его как есть). Если Origin нет или он «null»
+    (строгая политика Referer у браузера), хватает Sec-Fetch-Site: same-origin. Referer, если он есть, должен вести
+    на страницу этого же сайта. Отсекает отправку чужими страницами; скрипт подставит любые заголовки, поэтому это
+    не замена ловушке и лимитам."""
     host = request.host.lower()
-    origin = urlsplit(request.headers.get("Origin", ""))
-    if origin.scheme not in ("http", "https") or origin.netloc.lower() != host or origin.path not in ("", "/"):
+    origin = request.headers.get("Origin", "").strip().lower()
+    if origin and origin != "null":
+        parts = urlsplit(origin)
+        if parts.path not in ("", "/") or not _same_host(parts.scheme, parts.netloc, host):
+            return False
+    elif request.headers.get("Sec-Fetch-Site", "").lower() != "same-origin":
         return False
     referer = request.headers.get("Referer")
     if referer:
         ref = urlsplit(referer)
-        if ref.netloc.lower() != host or not (ref.path == f"/sites/{slug}" or ref.path.startswith(f"/sites/{slug}/")):
+        if not _same_host(ref.scheme.lower(), ref.netloc.lower(), host):
+            return False
+        if not (ref.path == f"/sites/{slug}" or ref.path.startswith(f"/sites/{slug}/")):
             return False
     return True
 
@@ -94,6 +118,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
     # успевает один адрес (30 в час), — один отправитель сайт не закроет. Если лимит набран, форма сайта получает
     # отказ и сама предлагает написать владельцу в Telegram или на почту — клиент не теряется.
     site_limit = limiter(100, 3600)
+    site_alerts = limiter(1, 3600)            # о лимите сайта — одно сообщение админу в час на сайт
 
     def admin_only(handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
         async def wrapped(request: web.Request) -> web.StreamResponse:
@@ -121,36 +146,53 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
 
     async def lead(request: web.Request) -> web.Response:
         ip = client_ip(request)
-        if lead_limit.blocked(ip):
-            return _error(429, "Слишком много заявок. Попробуйте позже.")
         slug = request.match_info["slug"]
-        project = await store.by_slug(slug) if SLUG.match(slug) else None
-        if project is None or not project.version:
+        if not SLUG.match(slug):
             return _error(404, "Сайт не найден.")
+        # Заголовки — до базы и до лимитов: чужой запрос ничего не тратит.
         if not from_site_page(request, slug):
             return _error(403, "Заявку можно отправить только со страницы сайта.")
-        if site_limit.blocked(slug):
+        if lead_limit.blocked(ip):
             return _error(429, "Слишком много заявок. Попробуйте позже.")
-        raw = await _read_limited(request, 8 * 1024)
-        if raw is None:
-            return _error(413, "Заявка слишком большая.")
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return _error(400, "Заявка должна быть в формате JSON.")
-        if not isinstance(data, dict):
-            return _error(400, "Пустая заявка.")
-        if data.get("website"):                       # скрытое поле: его заполняют только боты
-            lead_limit.hit(ip)                        # общий лимит сайта ловушка не тратит
-            return web.json_response({"ok": True})
-        name, phone, message = _clean(data.get("name"), 80), _clean(data.get("phone"), 30), _clean(data.get("message"), 1000)
-        if not name or sum(ch.isdigit() for ch in phone) < 7:
-            return _error(400, "Нужны имя и телефон.")
+        if site_limit.blocked(slug):
+            log.warning("заявки на сайт %s: лимит %s в час набран, новые отклоняются", slug, site_limit.limit)
+            if not site_alerts.blocked(slug):
+                site_alerts.hit(slug)
+                on_admin_action(f"⚠️ Сайт клиента {slug}: {site_limit.limit} заявок за час, новые отклоняются до конца часа.\n"
+                                "Похоже на бота. Посетителям форма предлагает написать владельцу напрямую.")
+            return _error(429, "Слишком много заявок. Попробуйте позже.")
+        # Места занимаются сразу, до первого await: одновременные запросы не проскочат лимит разом.
         lead_limit.hit(ip)
         site_limit.hit(slug)
-        await store.add_lead(project.id, name, phone, message)
-        wake_worker()
-        return web.json_response({"ok": True})
+        keep_ip = keep_site = False
+        try:
+            project = await store.by_slug(slug)
+            if project is None or not project.version:
+                return _error(404, "Сайт не найден.")
+            raw = await _read_limited(request, 8 * 1024)
+            if raw is None:
+                return _error(413, "Заявка слишком большая.")
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return _error(400, "Заявка должна быть в формате JSON.")
+            if not isinstance(data, dict):
+                return _error(400, "Пустая заявка.")
+            if data.get("website"):                   # скрытое поле: его заполняют только боты
+                keep_ip = True                        # лимит адреса тратит, лимит сайта — нет
+                return web.json_response({"ok": True})
+            name, phone, message = _clean(data.get("name"), 80), _clean(data.get("phone"), 30), _clean(data.get("message"), 1000)
+            if not name or sum(ch.isdigit() for ch in phone) < 7:
+                return _error(400, "Нужны имя и телефон.")
+            keep_ip = keep_site = True
+            await store.add_lead(project.id, name, phone, message)
+            wake_worker()
+            return web.json_response({"ok": True})
+        finally:
+            if not keep_site:
+                site_limit.undo(slug)
+            if not keep_ip:
+                lead_limit.undo(ip)
 
     # ---------- страница совета ----------
     async def council_page(request: web.Request) -> web.StreamResponse:

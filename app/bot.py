@@ -35,6 +35,8 @@ RETRY_EVERY = 60             # секунд между проходами дос
 MAX_BACKOFF = 3600           # пауза после неудачи растёт вдвое (1, 2, 4… минуты), но не больше часа
 PURGE_EVERY = 3600           # секунд между проверками срока хранения заявок
 MAX_ALERTS = 50              # столько служебных уведомлений ждут, пока Telegram недоступен
+ORDER_SURGE = 120            # новых заявок за час: дальше в чат — не по одной, а сводкой
+DIGEST_EVERY = 600           # секунд между сводками во время наплыва
 MESSAGE_LIMIT = 3900         # у Telegram предел 4096 знаков в сообщении
 TASHKENT = timezone(timedelta(hours=5))
 SORRY = {                                  # ответ человеку, если обработчик упал
@@ -85,8 +87,11 @@ def order_header(order: Order) -> str:
 class Notifier:
     """Пересылает сохранённые заявки. Не получилось сейчас — повторит позже, заявка не пропадёт."""
 
-    def __init__(self, cfg: Config, storage: Storage, bot: Bot | None) -> None:
+    def __init__(self, cfg: Config, storage: Storage, bot: Bot | None, *, surge: int = ORDER_SURGE,
+                 digest_every: float = DIGEST_EVERY) -> None:
         self._cfg, self._storage, self._bot = cfg, storage, bot
+        self._surge, self._digest_every = surge, digest_every
+        self._digest_at = float("-inf")             # когда ушла последняя сводка
         self._wake = asyncio.Event()
         self._alerts: deque[str] = deque(maxlen=MAX_ALERTS)
         self._not_before: dict[int, float] = {}     # номер заявки → раньше этого времени не пробовать
@@ -150,8 +155,12 @@ class Notifier:
         """Пробует переслать всё недоставленное. Возвращает число доставленных заявок."""
         if self._bot is None or not self._cfg.admin_chat_ids:
             return 0
-        done = 0
         now = self.clock()
+        hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+        if await self._storage.count_since(hour_ago) >= self._surge:
+            await self._deliver_digest(now)          # наплыв (часто бот): заявки сохранены, в чат — сводкой
+            return 0
+        done = 0
         for order in await self._storage.pending(MAX_ATTEMPTS):
             if self._not_before.get(order.number, 0.0) > now:
                 continue                      # после неудачи ждёт своей паузы
@@ -166,6 +175,21 @@ class Notifier:
                 await self._storage.mark(order.number, False)
                 self._not_before[order.number] = now + self._backoff(order.attempts + 1)
         return done
+
+    async def _deliver_digest(self, now: float) -> None:
+        """Во время наплыва — одна сводка раз в DIGEST_EVERY: сколько новых заявок, без контактов."""
+        if now - self._digest_at < self._digest_every:
+            return
+        numbers = await self._storage.pending_numbers()
+        if not numbers:
+            return
+        text = (f"📈 Наплыв заявок с сайта: {len(numbers)} новых (№ {numbers[0]}–{numbers[-1]}). Возможно, бот.\n"
+                f"Заявки сохранены; по одной не пересылаю, чтобы не завалить чат. Смотрите /last.")
+        results = [await self._send_alert(chat_id, text) for chat_id in self._cfg.admin_chat_ids]
+        if any(results):
+            await self._storage.mark_delivered(numbers)
+            self._digest_at = now
+            log.warning("наплыв заявок: сводка о %s заявках вместо пересылки по одной", len(numbers))
 
     async def resend(self, number: int) -> bool:
         """Вернуть заявку в доставку заново (кнопка «Переотправить» в /last). False — заявки нет или она доставлена."""

@@ -68,6 +68,26 @@ class Storage(PgStore):
             conn.execute("UPDATE orders SET delivered = %s, attempts = attempts + 1 WHERE number = %s", (int(delivered), number))
         await self._run(work)
 
+    async def count_since(self, cutoff: str) -> int:
+        """Сколько заявок получено начиная с cutoff (время UTC в формате ISO, как в created_at)."""
+        def work(conn: Conn) -> int:
+            row = conn.execute("SELECT count(*) AS n FROM orders WHERE created_at >= %s", (cutoff,)).fetchone()
+            return int(row["n"]) if row else 0
+        return await self._run(work)
+
+    async def pending_numbers(self) -> list[int]:
+        """Номера всех недоставленных заявок, по порядку."""
+        def work(conn: Conn) -> list[int]:
+            rows = conn.execute("SELECT number FROM orders WHERE delivered = 0 ORDER BY number").fetchall()
+            return [int(r["number"]) for r in rows]
+        return await self._run(work)
+
+    async def mark_delivered(self, numbers: list[int]) -> None:
+        """Отметить заявки доставленными разом: о них ушла сводка."""
+        def work(conn: Conn) -> None:
+            conn.execute("UPDATE orders SET delivered = 1, attempts = attempts + 1 WHERE number = ANY(%s)", (numbers,))
+        await self._run(work)
+
     async def retry(self, number: int) -> bool:
         """Недоставленную заявку — снова в доставку, счётчик попыток с нуля. False — нет такой или уже доставлена."""
         def work(conn: Conn) -> bool:
