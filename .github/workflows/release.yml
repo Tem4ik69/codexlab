@@ -78,14 +78,21 @@ jobs:
     steps:
       - name: Секреты — только в окружении production
         env:
-          REPO_LEVEL: ${{ secrets.DEPLOY_SSH_KEY != '' }}
+          # Все секреты джобы release: новый секрет — добавить и сюда
+          REPO_LEVEL: >-
+            ${{ secrets.DEPLOY_SSH_KEY != '' || secrets.ADMIN_PASSWORD != ''
+            || secrets.BOT_TOKEN != '' || secrets.ANTHROPIC_API_KEY != ''
+            || secrets.S3_ACCESS_KEY != '' || secrets.S3_SECRET_KEY != ''
+            || secrets.BACKUP_PASSPHRASE != ''
+            || secrets.HC_PING_DB != '' || secrets.HC_PING_CHECK != ''
+            || secrets.HC_PING_WEB != '' || secrets.HC_PING_ADMIN != '' }}
         run: |
           set -euo pipefail
           if [ "$REPO_LEVEL" = true ]; then
             echo "::error::Секреты ещё на уровне репозитория — перенесите их в Settings → Environments → production и удалите из Repository secrets (deploy/uzcloud/README.md)."
             exit 1
           fi
-          echo "Ключа выкладки на уровне репозитория нет"
+          echo "Секретов релиза на уровне репозитория нет"
 
   release:
     needs: secrets

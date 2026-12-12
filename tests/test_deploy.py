@@ -106,7 +106,12 @@ class WorkflowsCase(unittest.TestCase):
         text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
         job = text[text.index("\n  secrets:\n"):text.index("\n  release:\n")]
         self.assertNotIn("environment:", job)
-        self.assertIn("REPO_LEVEL: ${{ secrets.DEPLOY_SSH_KEY != '' }}", job)  # через env, не в run
+        self.assertIn("REPO_LEVEL: >-", job)                              # через env, не в run
+        release = text[text.index("\n  release:\n"):]
+        checked = set(re.findall(r"secrets\.([A-Z0-9_]+) != ''", job))
+        self.assertGreaterEqual(len(checked), 11)
+        self.assertEqual(checked, set(re.findall(r"secrets\.([A-Z0-9_]+)", release)))  # новый секрет — и в проверку
+        self.assertEqual(job.count("secrets."), len(checked))            # все через != '' и ||
         self.assertIn("\n  release:\n    needs: secrets\n", text)
         script = step_script("Секреты — только в окружении production")
         self.assertNotIn("secrets.", script)
@@ -133,6 +138,7 @@ class WorkflowsCase(unittest.TestCase):
             '  echo "ssh $*" >> calls\n'
             '  case "$*" in *ssh-keyscan*) echo "$ADMIN_IP ssh-ed25519 ADMINKEY"; return 0 ;; esac\n'
             '  if [ "${STALE:-}" = 1 ]; then echo "Host key verification failed." >&2; return 255; fi\n'
+            '  if [ "${STALE:-}" = denied ]; then echo "deploy@web: Permission denied (publickey)." >&2; return 255; fi\n'
             '}\n'
         )
         pinned = "203.0.113.5 ssh-ed25519 PINNED"
@@ -156,6 +162,11 @@ class WorkflowsCase(unittest.TestCase):
         code, _, _, _, out = run(pinned, "false", stale="1")
         self.assertNotEqual(code, 0)                                     # ключи сменились — подсказка
         self.assertIn("удалите переменную PROD_KNOWN_HOSTS", out)
+
+        code, known, _, calls, _ = run(pinned, "true", stale="denied")
+        self.assertEqual(code, 0)                                        # другой сбой входа (до подготовки) — дальше
+        self.assertEqual(known.strip(), pinned)
+        self.assertIn("ssh -o BatchMode=yes web true", calls)
 
         code, known, _, calls, out = run("", "false")
         self.assertNotEqual(code, 0)                                     # без ключей и без подготовки — стоп
