@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -27,6 +28,17 @@ def images() -> dict[str, list[str]]:
     for ref in re.findall(r"^[A-Z_]+_IMAGE=(\S+)", (UZCLOUD / "backup.sh").read_text(encoding="utf-8"), re.M):
         found.setdefault(ref, []).append("backup.sh")
     return found
+
+
+def step_block(name: str) -> str:
+    """Шаг release.yml целиком — до следующего шага или следующей джобы."""
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    return re.search(rf"- name: {re.escape(name)}\n(.*?)(?=\n      - |\n  [a-z][\w-]*:\n|\Z)", text, re.S).group(1)
+
+
+def step_script(name: str) -> str:
+    """run: шага — как его выполнит GitHub, без отступа YAML."""
+    return textwrap.dedent(step_block(name).split("run: |\n", 1)[1])
 
 
 class ImagesCase(unittest.TestCase):
@@ -52,16 +64,15 @@ class WorkflowsCase(unittest.TestCase):
 
     def test_release_gate_comes_first(self):
         text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-        steps = re.findall(r"^      - (?:name|uses): (.+)$", text, re.M)
+        release = text[text.index("\n  release:\n"):]
+        steps = re.findall(r"^      - (?:name|uses): (.+)$", release, re.M)
         self.assertEqual(steps[0], "Кто и откуда выкладывает")  # до checkout и до любого SSH
         self.assertIn("vars.RELEASE_ACTORS", text)
         self.assertIn("vars.RELEASE_BRANCH || 'main'", text)
 
     def test_release_gate_logic(self):
         """Сам шаг проверки — как его выполнит GitHub, с разными логинами и ветками."""
-        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-        script = re.search(r"- name: Кто и откуда выкладывает\n.*?run: \|\n(.*?)\n\n", text, re.S).group(1)
-        script = "\n".join(line[10:] for line in script.splitlines())
+        script = step_script("Кто и откуда выкладывает")
 
         def run(actor, ref, allowed="Tem4ik69, nsayfullaev2007-dev", branch="uzcloud"):
             env = {"PATH": os.environ["PATH"], "ACTOR": actor, "ALLOWED": allowed, "BRANCH": branch, "GITHUB_REF": ref}
@@ -73,6 +84,100 @@ class WorkflowsCase(unittest.TestCase):
         self.assertNotEqual(run("Tem4ik69", "refs/heads/feature"), 0)        # не та ветка
         self.assertNotEqual(run("Tem4ik69", "refs/heads/uzcloud", allowed=""), 0)  # список пуст — никому
         self.assertNotEqual(run("tem4ik", "refs/heads/uzcloud"), 0)          # часть логина не считается
+
+    def test_release_gate_checks_who_pressed(self):
+        """При перезапуске github.actor — первый запускавший; проверяется тот, кто нажал."""
+        gate = step_block("Кто и откуда выкладывает")
+        self.assertIn("ACTOR: ${{ github.triggering_actor }}", gate)
+        self.assertNotIn("github.actor }}", gate)
+
+    def test_release_in_production_environment(self):
+        """Секреты — окружения production; запись релиза ставит сам GitHub, второй — нет."""
+        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        release = text[text.index("\n  release:\n"):]
+        self.assertRegex(release, r"\n    environment:\n      name: production\n      url: https://")
+        self.assertRegex(release, r"\n    permissions:\n(?:      .*\n)*?      deployments: read\n")
+        self.assertNotIn("deployments: write", text)
+        self.assertNotRegex(text, r'gh api "repos/\$GITHUB_REPOSITORY/deployments" --input')
+        self.assertIn("deployments?environment=production&per_page=100", text)  # прошлый релиз — по записям окружения
+
+    def test_secrets_only_in_environment(self):
+        """Джоба без окружения: ключ выкладки виден ей — секреты ещё в репозитории, релиз — стоп."""
+        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        job = text[text.index("\n  secrets:\n"):text.index("\n  release:\n")]
+        self.assertNotIn("environment:", job)
+        self.assertIn("REPO_LEVEL: >-", job)                              # через env, не в run
+        release = text[text.index("\n  release:\n"):]
+        checked = set(re.findall(r"secrets\.([A-Z0-9_]+) != ''", job))
+        self.assertGreaterEqual(len(checked), 11)
+        self.assertEqual(checked, set(re.findall(r"secrets\.([A-Z0-9_]+)", release)))  # новый секрет — и в проверку
+        self.assertEqual(job.count("secrets."), len(checked))            # все через != '' и ||
+        self.assertIn("\n  release:\n    needs: secrets\n", text)
+        script = step_script("Секреты — только в окружении production")
+        self.assertNotIn("secrets.", script)
+
+        def run(repo_level):
+            env = {"PATH": os.environ["PATH"], "REPO_LEVEL": repo_level}
+            return subprocess.run(["bash", "-c", script], env=env, capture_output=True, encoding="utf-8")
+
+        res = run("true")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Repository secrets", res.stdout)
+        self.assertEqual(run("false").returncode, 0)
+
+    def test_release_known_hosts(self):
+        """Без PROD_KNOWN_HOSTS — стоп; ключи с машин берутся только при подготовке машин."""
+        self.assertIn("BOOTSTRAP: ${{ inputs.bootstrap }}", step_block("SSH").split("run: |")[0])
+        script = step_script("SSH")
+        script = script[script.index("# Ключи машин"):].replace("~/.ssh/known_hosts", '"$KH"')
+        # Вместо сети — заглушки: сайт и админка отвечают своими ключами, вызовы — в журнал.
+        # STALE=1 — ключи машин сменились, ssh не входит
+        stubs = (
+            'ssh-keyscan() { echo keyscan >> calls; echo "$HOST ssh-ed25519 WEBKEY"; }\n'
+            'ssh() {\n'
+            '  echo "ssh $*" >> calls\n'
+            '  case "$*" in *ssh-keyscan*) echo "$ADMIN_IP ssh-ed25519 ADMINKEY"; return 0 ;; esac\n'
+            '  if [ "${STALE:-}" = 1 ]; then echo "Host key verification failed." >&2; return 255; fi\n'
+            '  if [ "${STALE:-}" = denied ]; then echo "deploy@web: Permission denied (publickey)." >&2; return 255; fi\n'
+            '}\n'
+        )
+        pinned = "203.0.113.5 ssh-ed25519 PINNED"
+
+        def run(known, bootstrap, stale="0"):
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {"PATH": os.environ["PATH"], "HOST": "203.0.113.5", "ADMIN_IP": "10.0.0.6",
+                       "BOOTSTRAP_USER": "root", "KNOWN_HOSTS": known, "BOOTSTRAP": bootstrap, "STALE": stale,
+                       "KH": "known_hosts", "GITHUB_STEP_SUMMARY": "summary"}
+                res = subprocess.run(["bash", "-c", "set -euo pipefail\n" + stubs + script], env=env,
+                                     cwd=tmp, capture_output=True, encoding="utf-8")
+                read = lambda name: (Path(tmp) / name).read_text(encoding="utf-8") if (Path(tmp) / name).exists() else ""
+                return res.returncode, read("known_hosts"), read("summary"), read("calls"), res.stdout
+
+        for bootstrap in ("false", "true"):                              # закреплены — с галочкой и без
+            code, known, _, calls, _ = run(pinned, bootstrap)
+            self.assertEqual(code, 0)
+            self.assertEqual(known.strip(), pinned)
+            self.assertNotIn("keyscan", calls)                           # ключи с машин не берутся
+
+        code, _, _, _, out = run(pinned, "false", stale="1")
+        self.assertNotEqual(code, 0)                                     # ключи сменились — подсказка
+        self.assertIn("удалите переменную PROD_KNOWN_HOSTS", out)
+
+        code, known, _, calls, _ = run(pinned, "true", stale="denied")
+        self.assertEqual(code, 0)                                        # другой сбой входа (до подготовки) — дальше
+        self.assertEqual(known.strip(), pinned)
+        self.assertIn("ssh -o BatchMode=yes web true", calls)
+
+        code, known, _, calls, out = run("", "false")
+        self.assertNotEqual(code, 0)                                     # без ключей и без подготовки — стоп
+        self.assertEqual((known, calls), ("", ""))                       # и машины не спрашиваем
+        self.assertIn("PROD_KNOWN_HOSTS", out)
+
+        code, known, summary, calls, _ = run("", "true")
+        self.assertEqual(code, 0)                                        # подготовка новых машин — как раньше
+        self.assertIn("WEBKEY", known)
+        self.assertIn("ADMINKEY", known)
+        self.assertIn("PROD_KNOWN_HOSTS", summary)                       # что сохранить — в сводке
 
 
 class ReleaseFilesCase(unittest.TestCase):

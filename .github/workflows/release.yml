@@ -18,7 +18,9 @@
 #   снялась — релиз останавливается до любых изменений;
 # - машина админки: база, схема, админка, копии в расписании; затем
 #   машина сайта (release.sh: не поднялась — возвращается прежняя версия);
-# - проверка снаружи, как посетитель; запись релиза в Environments → production;
+# - проверка снаружи, как посетитель; релиз записывает сам GitHub в
+#   Environments → production (у джобы environment: production): удачный
+#   запуск — запись success с коммитом запуска;
 # - «проверить восстановление» — поднять последнюю ночную копию базы во
 #   временной базе и сверить с боевой (backup.sh check).
 #
@@ -26,9 +28,20 @@
 # сети (порты 22, 80 и 443), машина админки — через неё (ProxyJump) по
 # частному адресу.
 #
-# Секреты и переменные (Settings → Secrets and variables → Actions) — в
-# deploy/uzcloud/README.md, «Первый запуск». Репозиторий публичный, журналы
-# Actions видят все: пароли, ключи и значения настроек в журнал не выводятся.
+# Секреты и переменные — в deploy/uzcloud/README.md, «Первый запуск».
+# Секреты — ТОЛЬКО в Settings → Environments → production (Environment
+# secrets): джоба релиза получает их после подтверждения и только из
+# разрешённой ветки. Секрет уровня репозитория видит любая джоба без
+# окружения — поэтому джоба «секреты» останавливает релиз, если ключ
+# выкладки виден без окружения. Переменные — в Settings → Secrets and
+# variables → Actions → Variables; PROD_HOST — обязательно там: условие
+# джоб (if) проверяется до окружения.
+# Окружение production с правилами (подтверждение, ветки) создать ДО слияния
+# этого файла: первый запуск без него создаст окружение сам — без правил.
+# Правило веток окружения совпадает с RELEASE_BRANCH: до переезда в нём
+# и uzcloud, иначе GitHub не пустит джобу в окружение.
+# Репозиторий публичный, журналы Actions видят все: пароли, ключи и значения
+# настроек в журнал не выводятся.
 name: release
 
 on:
@@ -55,15 +68,48 @@ permissions:
   contents: read
 
 jobs:
+  secrets:
+    # Без окружения: секрет виден здесь — значит, он ещё на уровне
+    # репозитория, и подтверждение окружения его не защищает
+    if: vars.PROD_HOST != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Секреты — только в окружении production
+        env:
+          # Все секреты джобы release: новый секрет — добавить и сюда
+          REPO_LEVEL: >-
+            ${{ secrets.DEPLOY_SSH_KEY != '' || secrets.ADMIN_PASSWORD != ''
+            || secrets.BOT_TOKEN != '' || secrets.ANTHROPIC_API_KEY != ''
+            || secrets.S3_ACCESS_KEY != '' || secrets.S3_SECRET_KEY != ''
+            || secrets.BACKUP_PASSPHRASE != ''
+            || secrets.HC_PING_DB != '' || secrets.HC_PING_CHECK != ''
+            || secrets.HC_PING_WEB != '' || secrets.HC_PING_ADMIN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$REPO_LEVEL" = true ]; then
+            echo "::error::Секреты ещё на уровне репозитория — перенесите их в Settings → Environments → production и удалите из Repository secrets (deploy/uzcloud/README.md)."
+            exit 1
+          fi
+          echo "Секретов релиза на уровне репозитория нет"
+
   release:
+    needs: secrets
     if: vars.PROD_HOST != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # Секреты окружения — после подтверждения и только из разрешённой ветки.
+    # Запись релиза (deployment) GitHub создаёт сам: коммит запуска
+    # (github.sha — его же берёт checkout), статус — по итогу джобы
+    environment:
+      name: production
+      url: https://${{ vars.PROD_DOMAIN || 'new.codexlab.uz' }}
     permissions:
       contents: read
       actions: read
-      # Запись удачного релиза — Environments → production
-      deployments: write
+      # Прошлый релиз — по записям Environments → production
+      deployments: read
     env:
       HOST: ${{ vars.PROD_HOST }}
       WEB_IP: ${{ vars.PROD_WEB_IP }}
@@ -75,8 +121,10 @@ jobs:
     steps:
       - name: Кто и откуда выкладывает
         env:
-          ACTOR: ${{ github.actor }}
+          # Кто нажал: при перезапуске github.actor — первый запускавший
+          ACTOR: ${{ github.triggering_actor }}
           ALLOWED: ${{ vars.RELEASE_ACTORS }}
+          # Правило веток окружения production — то же, что RELEASE_BRANCH
           BRANCH: ${{ vars.RELEASE_BRANCH || 'main' }}
         run: |
           set -euo pipefail
@@ -118,7 +166,11 @@ jobs:
             exit 1
           fi
 
-          # Прошлый релиз — последняя удачная запись в окружении production
+          # Прошлый релиз — последняя удачная запись в окружении production.
+          # Запись этого запуска ещё в работе (in_progress) — не попадёт.
+          # Запись — итог всей джобы, а не «что на машинах»: упала проверка
+          # снаружи после выкладки — на машинах новая версия, а запись failure.
+          # Записи — на каждый запуск, и отклонённые тоже: смотрим 100
           prev=""
           while read -r id commit; do
             state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')
@@ -126,7 +178,7 @@ jobs:
               prev=$commit
               break
             fi
-          done < <(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=30" --jq '.[] | "\(.id) \(.sha)"')
+          done < <(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=100" --jq '.[] | "\(.id) \(.sha)"')
 
           {
             echo "## Релиз ${sha:0:12} на https://$SITE_DOMAIN"
@@ -158,6 +210,7 @@ jobs:
       - name: SSH
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          BOOTSTRAP: ${{ inputs.bootstrap }}
         run: |
           set -euo pipefail
           if [ -z "$DEPLOY_SSH_KEY" ]; then
@@ -194,10 +247,23 @@ jobs:
             ConnectTimeout 20
           CONF
 
-          # Ключи машин: из переменной PROD_KNOWN_HOSTS, иначе — с самих машин
-          # (машина админки — через машину сайта) и подсказка, что сохранить
+          # Ключи машин — из переменной PROD_KNOWN_HOSTS. Без неё — только при
+          # подготовке машин: ключи с самих машин (машина админки — через
+          # машину сайта) и подсказка, что сохранить
           if [ -n "$KNOWN_HOSTS" ]; then
             printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+            # Ключ машины сменился (новая машина, переустановка) — понятная
+            # подсказка; другие сбои входа покажут следующие шаги
+            for machine in web admin; do
+              if out=$(ssh -o BatchMode=yes "$machine" true 2>&1); then continue; fi
+              if [[ "$out" == *"Host key verification failed"* ]]; then
+                echo "::error::Ключи машин сменились ($machine): удалите переменную PROD_KNOWN_HOSTS и запустите релиз с галочкой «подготовить машины» — новое значение будет в сводке."
+                exit 1
+              fi
+            done
+          elif [ "$BOOTSTRAP" != true ]; then
+            echo "::error::Нет переменной PROD_KNOWN_HOSTS — ключи машин не закреплены, релиз не входит на машины. Новые машины или новый адрес — запуск с галочкой «подготовить машины», значение для переменной будет в сводке (deploy/uzcloud/README.md)."
+            exit 1
           else
             ssh-keyscan -t ed25519 "$HOST" 2>/dev/null > ~/.ssh/known_hosts
             if [ ! -s ~/.ssh/known_hosts ]; then
@@ -468,24 +534,16 @@ jobs:
           admin=$(ssh web "curl -fsS http://$ADMIN_IP:8080/api/health")
           echo "Машина админки: роль $(jq -r .role <<< "$admin"), бот: $(jq -r .bot <<< "$admin"), студия: $(jq -r .studio <<< "$admin")"
 
-      - name: Релиз записан
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Релиз выложен
         run: |
           set -euo pipefail
+          # Запись в Environments → production ставит GitHub по итогу джобы
           sha=$(git rev-parse HEAD)
-          id=$(jq -n --arg ref "$sha" '{ref: $ref, environment: "production", auto_merge: false,
-                 required_contexts: [], production_environment: true,
-                 description: "Релиз на машинах UzCloud"}' \
-               | gh api "repos/$GITHUB_REPOSITORY/deployments" --input - --jq .id)
-          gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" \
-            -f state=success -f environment_url="https://$SITE_DOMAIN" \
-            -f log_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
           echo "Готово: https://$SITE_DOMAIN — \`${sha:0:12}\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Проверка восстановления
-        # Релиз уже выложен и записан: сбой здесь — предупреждение, а не
-        # упавший релиз. Вывод — без данных из базы
+        # Релиз уже выложен: сбой здесь — предупреждение, а не упавший
+        # релиз (и запись в production — success). Вывод — без данных из базы
         if: inputs.restore_check
         run: |
           set -uo pipefail
