@@ -397,6 +397,20 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("javascript", js.headers["Content-Type"])
         self.assertNotIn("sessionStorage.setItem", await js.text())                       # пароль в браузере не хранится
 
+    async def test_reissue_project_link(self) -> None:
+        """Ссылка клиента бессрочная, поэтому её можно перевыпустить: прежняя сразу перестаёт открываться."""
+        from app.studio.links import reissue
+
+        project = await self.store.create_project(BRIEF, "bodom")
+        self.assertEqual((await self.client.get(f"/api/studio/p/{project.token}/feed")).status, 200)
+        link = await reissue(self.store, "bodom", "https://codexlab.uz")
+        self.assertTrue(link.startswith("https://codexlab.uz/studio/p/"))
+        token = link.rsplit("/", 1)[1]
+        self.assertNotEqual(token, project.token)
+        self.assertEqual((await self.client.get(f"/api/studio/p/{project.token}/feed")).status, 404)
+        self.assertEqual((await self.client.get(f"/api/studio/p/{token}/feed")).status, 200)
+        self.assertIsNone(await reissue(self.store, "nope"))
+
     async def test_council_login_gives_httponly_session(self) -> None:
         self.assertEqual((await self.client.post("/api/council/login")).status, 401)
         self.assertEqual((await self.client.post("/api/council/login", headers={"Authorization": "Bearer wrong"})).status, 401)

@@ -132,6 +132,16 @@ class StudioStore(PgStore):
             return ProjectCard(**row) if row else None
         return await self._run(work)
 
+    async def reissue_token(self, slug: str) -> str | None:
+        """Новая ссылка на страницу хода работ: прежняя сразу перестаёт открываться. None — нет такого проекта."""
+        token = secrets.token_urlsafe(16)
+
+        def work(conn: Conn) -> str | None:
+            row = conn.execute("UPDATE projects SET token = %s, updated_at = %s WHERE slug = %s RETURNING id",
+                               (token, utc_now(), slug)).fetchone()
+            return token if row else None
+        return await self._run(work)
+
     async def by_slug(self, slug: str) -> Project | None:
         def work(conn: Conn) -> Project | None:
             row = conn.execute("SELECT * FROM projects WHERE slug = %s", (slug,)).fetchone()
