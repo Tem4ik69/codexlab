@@ -731,12 +731,17 @@ class AdminLoginThrottleCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("секрет-который-подбирают", joined)
         self.assertNotIn(PASSWORD, joined)
 
-    async def test_short_password_warns_at_start(self) -> None:
-        with self.assertLogs("site.web", "WARNING") as logs:
-            create_app(make_config(Path(self.tmp.name), admin_password="short-pass-13"), SimpleNamespace(db=None),
-                       lambda: None, site=FakeSite())
-        self.assertIn("короче 16 символов", "\n".join(logs.output))
-        self.assertNotIn("short-pass-13", "\n".join(logs.output))                       # сам пароль в журнал не попадает
+    def test_short_password_refused(self) -> None:
+        """ADMIN_PASSWORD короче 16 символов сервер не принимает: при подборе со многих адресов держит только длина."""
+        def load(password: str) -> Config:
+            with mock.patch.dict(os.environ, {"ADMIN_PASSWORD": password}, clear=True), mock.patch("app.config.load_env_file"):
+                return Config.from_env()
+        with self.assertRaises(ConfigError) as caught:
+            load("short-pass-1234")                                                    # 15 символов
+        self.assertIn("16", str(caught.exception))
+        self.assertNotIn("short-pass-1234", str(caught.exception))                      # сам пароль в текст не попадает
+        self.assertTrue(load("long-enough-1234").publish_enabled)                     # 16 — можно
+        self.assertFalse(load("").publish_enabled)                                     # пустой — публикация выключена
 
     async def test_ipv6_failures_are_counted_per_48(self) -> None:
         for number in range(5):                                 # пять разных сетей /64 внутри одной /48

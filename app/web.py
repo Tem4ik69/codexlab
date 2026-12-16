@@ -38,11 +38,11 @@ MAX_PUBLISH_BYTES = 12 * 1024 * 1024
 # (вдвое дольше, когда со всех адресов их больше порога тревоги), но не дольше AUTH_DELAY_MAX.
 # Одновременно ждут не больше AUTH_MAX_WAITING ответов: сверх этого неверный пароль сразу получает 429.
 # Честно: задержка мешает только последовательному подбору — параллельные запросы её не замечают.
-# Защищает лимит неудач на адрес (IPv6 — на сеть /48) и длинный случайный ADMIN_PASSWORD (16+ символов).
+# Защищает лимит неудач на адрес (IPv6 — на сеть /48) и длинный случайный ADMIN_PASSWORD (16+ символов:
+# короче сервер не запустится, app/config.py).
 AUTH_DELAY_STEP = 0.5
 AUTH_DELAY_MAX = 3.0
 AUTH_MAX_WAITING = 20
-AUTH_MIN_PASSWORD = 16             # короче — предупреждение в журнале при запуске
 AUTH_TOTAL_CAP = 10_000            # сколько неверных паролей за час помним со всех адресов: память не растёт без конца
 _auth_sleep = asyncio.sleep           # задержка неверного ответа; своё имя — чтобы проверки подменяли только её
 MAX_TEXT_CHARS = 20_000
@@ -311,9 +311,6 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
     auth_alarm = RateLimiter(limit=1, window=3600)        # о подборе со многих адресов — одно сообщение в час
     auth_waiting = [0]                                    # сколько неверных паролей сейчас ждут ответа
     event_limit = RateLimiter(limit=30, window=600)       # счётчик воронки: до 30 событий за 10 минут с адреса
-
-    if cfg.publish_enabled and len(cfg.admin_password) < AUTH_MIN_PASSWORD:
-        log.warning("ADMIN_PASSWORD короче %s символов: задайте длинный случайный пароль", AUTH_MIN_PASSWORD)
 
     @web.middleware
     async def headers(request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
