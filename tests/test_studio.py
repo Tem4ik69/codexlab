@@ -413,6 +413,8 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_council_login_gives_httponly_session(self) -> None:
         self.assertEqual((await self.client.post("/api/council/login")).status, 401)
+        for _ in range(8):                         # страница без сессии — не подбор: вход владельцу не закрывается
+            self.assertEqual((await self.client.get("/api/council/state")).status, 401)
         self.assertEqual((await self.client.post("/api/council/login", headers={"Authorization": "Bearer wrong"})).status, 401)
         login = await self.client.post("/api/council/login", headers=self.auth)
         self.assertEqual(login.status, 200)

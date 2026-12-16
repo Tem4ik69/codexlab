@@ -14,13 +14,14 @@
 -- название, ниша и стиль, без контактов клиента. Представление читает
 -- projects правами владельца (codexlab), поэтому самой таблицы роли сайта
 -- больше не нужно. token в карточке есть: по нему страница хода работ
--- находит проект.
+-- находит проект. NUL (\u0000) в брифе jsonb не принимает — его убираем
+-- до разбора, чтобы такой бриф не ронял карточку.
 
 CREATE VIEW project_cards AS
 SELECT id, token, slug, status, version, review, rating, created_at,
-       COALESCE(NULLIF(brief_json::jsonb ->> 'business', ''), slug) AS name,
-       COALESCE(brief_json::jsonb ->> 'niche', '') AS niche,
-       COALESCE(brief_json::jsonb ->> 'style', '') AS style
+       COALESCE(NULLIF(replace(brief_json, '\u0000', '')::jsonb ->> 'business', ''), slug) AS name,
+       COALESCE(replace(brief_json, '\u0000', '')::jsonb ->> 'niche', '') AS niche,
+       COALESCE(replace(brief_json, '\u0000', '')::jsonb ->> 'style', '') AS style
 FROM projects;
 
 REVOKE SELECT ON projects FROM codexlab_web;

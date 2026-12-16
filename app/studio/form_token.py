@@ -51,7 +51,7 @@ class FormTokens:
         """Проверяет токен и сразу помечает его использованным. Ответ — ключ для release(); None — токен не годится.
 
         Помечается до первого await обработчика: два одновременных запроса с одним токеном не пройдут оба."""
-        if not isinstance(token, str) or len(token) > 200:
+        if not isinstance(token, str) or len(token) > 200 or not token.isascii():
             return None
         body, _, signature = token.rpartition(".")
         parts = body.split(".")

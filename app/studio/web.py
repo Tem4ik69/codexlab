@@ -183,6 +183,10 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         async def wrapped(request: web.Request) -> web.StreamResponse:
             if sessions.valid(request.cookies.get(SESSION_COOKIE)):
                 return await handler(request)
+            # Ни сессии, ни пароля (страница открыта, сессия истекла) — не попытка подбора: в лимиты неудач и
+            # тревоги не идёт, иначе пять заходов на /council закрыли бы вход владельцу
+            if not request.headers.get("Authorization"):
+                return _error(401, "Нужен вход.")
             denied = await check_admin(request)
             return denied if denied is not None else await handler(request)
         return wrapped
@@ -229,6 +233,11 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
             return _error(400, "Заявка должна быть в формате JSON.")
         if not isinstance(data, dict):
             return _error(400, "Пустая заявка.")
+        trap = bool(data.get("website"))          # скрытое поле: его заполняют только боты
+        name, phone, message = _clean(data.get("name"), 80), _clean(data.get("phone"), 30), _clean(data.get("message"), 1000)
+        # Ошибка ввода — до токена, лимитов и базы: токен не тратит, базу не трогает
+        if not trap and (not name or sum(ch.isdigit() for ch in phone) < 7):
+            return _error(400, "Нужны имя и телефон.")
         # Без верного токена страницы (form_token.py) заявка отклоняется и ни один лимит не тратит:
         # скрипт, который шлёт заявки, не открывая сайт, не закроет форму настоящим посетителям.
         used = tokens.take(data.get("token"), slug)
@@ -252,12 +261,9 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
             project = await store.card_by_slug(slug)
             if project is None or not project.version:
                 return _error(404, "Сайт не найден.")
-            if data.get("website"):                   # скрытое поле: его заполняют только боты
-                keep_ip = keep_token = True           # лимит адреса тратит, лимит сайта — нет
-                return web.json_response({"ok": True, "token": tokens.issue(slug)})
-            name, phone, message = _clean(data.get("name"), 80), _clean(data.get("phone"), 30), _clean(data.get("message"), 1000)
-            if not name or sum(ch.isdigit() for ch in phone) < 7:
-                return _error(400, "Нужны имя и телефон.")
+            if trap:                                  # лимит адреса тратит, лимит сайта — нет; нового токена боту нет
+                keep_ip = keep_token = True
+                return web.json_response({"ok": True})
             keep_ip = keep_site = keep_token = True
             await store.add_lead(project.id, name, phone, message)
             wake_worker()

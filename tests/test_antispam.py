@@ -307,6 +307,7 @@ class SiteLeadCase(unittest.IsolatedAsyncioTestCase):
         forged = self.tokens.issue("bakery")
         self.assertEqual(await self.lead("bakery", self.page("bakery"), token=forged[:-2] + "xx"), 403)   # подпись не та
         self.assertEqual(await self.lead("bakery", self.page("bakery"), token=FormTokens().issue("bakery")), 403)  # чужой ключ
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token="bakery.1.é.x"), 403)   # не ASCII — 403, не 500
         self.assertEqual(self.store.lookups, 0)                                                # до базы не дошло
         once = self.tokens.issue("bakery")
         self.assertEqual(await self.lead("bakery", self.page("bakery"), token=once), 200)
