@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 import re
+import secrets
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import unquote, urlsplit
@@ -15,13 +18,21 @@ from aiohttp import web
 from app.news import NewsStore
 from app.studio.agents import AGENTS
 from app.studio.pipeline import Studio
-from app.studio.renderer import site_csp
+from app.studio.form_token import FormTokens
+from app.studio.renderer import serve_site, site_csp
 from app.studio.spec import slugify
 from app.studio.store import Project, StudioStore
 
 log = logging.getLogger("site.studio")
 
 PAGE = Path(__file__).resolve().parent / "assets" / "council.html"
+# Скрипт страницы совета — отдельным файлом: CSP (script-src 'self') встроенные скрипты не выполняет
+PAGE_JS = Path(__file__).resolve().parent / "assets" / "council.js"
+# Вход в совет агентов: пароль меняется на куки сессии HttpOnly — в браузере пароль не хранится
+SESSION_COOKIE = "council_session"
+SESSION_PATH = "/api/council"        # куки уходит только API совета, не страницам сайтов клиентов
+SESSION_TTL = 12 * 3600
+SESSION_MAX = 64                     # столько сессий помним; новая сверх — вытесняет самую старую
 SLUG = re.compile(r"^[a-z0-9-]{1,48}$")
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{10,40}$")
 
@@ -88,6 +99,36 @@ def _clean(value: Any, limit: int) -> str:
     return " ".join(str(value).split())[:limit] if isinstance(value, (str, int, float)) else ""
 
 
+class Sessions:
+    """Сессии совета агентов в памяти процесса машины админки. Перезапуск — войти снова.
+    Хранится хеш значения куки, не оно само."""
+
+    def __init__(self, ttl: float = SESSION_TTL, limit: int = SESSION_MAX, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ttl, self.limit, self._clock = ttl, limit, clock
+        self._live: dict[str, float] = {}           # sha256 куки → когда истекает
+
+    @staticmethod
+    def _key(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    def start(self) -> str:
+        now = self._clock()
+        for key, until in list(self._live.items()):
+            if until <= now:
+                del self._live[key]
+        while len(self._live) >= self.limit:
+            del self._live[next(iter(self._live))]
+        value = secrets.token_urlsafe(32)
+        self._live[self._key(value)] = now + self.ttl
+        return value
+
+    def valid(self, value: str | None) -> bool:
+        if not value or len(value) > 100:
+            return False
+        until = self._live.get(self._key(value))
+        return until is not None and until > self._clock()
+
+
 def agents_payload(stats: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for a in AGENTS:
@@ -112,7 +153,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
                  check_admin: Callable[[web.Request], Awaitable[web.Response | None]], client_ip: Callable[[web.Request], str],
                  limiter: Callable[[int, float], Any], wake_worker: Callable[[], None], wake_news: Callable[[], None],
                  on_admin_action: Callable[[str], None] = lambda text: None, public: bool = True, admin: bool = True,
-                 read_timeout: float = 15.0) -> None:
+                 read_timeout: float = 15.0, form_tokens: FormTokens | None = None, sessions: Sessions | None = None) -> None:
     """Адреса студии. public — для посетителей (сайты клиентов, заявки с них, страница проекта по ссылке, новости),
     admin — совет агентов и служебное API по паролю. На двух машинах первые — на машине сайта, вторые — админки."""
     lead_limit = limiter(5, 600)              # 5 заявок за 10 минут с одного адреса на сайты клиентов
@@ -121,9 +162,20 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
     # отказ и сама предлагает написать владельцу в Telegram или на почту — клиент не теряется.
     site_limit = limiter(100, 3600)
     site_alerts = limiter(1, 3600)            # о лимите сайта — одно сообщение админу в час на сайт
+    tokens = form_tokens or FormTokens()       # одноразовые токены формы заявки (form_token.py)
+    sessions = sessions or Sessions()          # вход в совет агентов по куки
 
     def admin_only(handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
         async def wrapped(request: web.Request) -> web.StreamResponse:
+            denied = await check_admin(request)
+            return denied if denied is not None else await handler(request)
+        return wrapped
+
+    def council_only(handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
+        """API совета: живая сессия (куки после входа) или пароль в Authorization, как у остального служебного API."""
+        async def wrapped(request: web.Request) -> web.StreamResponse:
+            if sessions.valid(request.cookies.get(SESSION_COOKIE)):
+                return await handler(request)
             denied = await check_admin(request)
             return denied if denied is not None else await handler(request)
         return wrapped
@@ -137,8 +189,8 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         html = await store.site_html(slug, int(version) if version else None)
         if html is None:
             raise web.HTTPNotFound()
-        return web.Response(text=html, content_type="text/html", charset="utf-8",
-                            headers={"Cache-Control": "no-cache", "Content-Security-Policy": site_csp()})
+        return web.Response(text=serve_site(html, tokens.issue(slug)), content_type="text/html", charset="utf-8",
+                            headers={"Cache-Control": "no-store", "Content-Security-Policy": site_csp()})
 
     async def site_redirect(request: web.Request) -> web.StreamResponse:
         slug = request.match_info["slug"]
@@ -156,59 +208,87 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
             return _error(403, "Заявку можно отправить только со страницы сайта.")
         if lead_limit.blocked(ip):
             return _error(429, "Слишком много заявок. Попробуйте позже.")
+        # Тело — до лимитов: в нём токен формы. Медленная отправка мест в лимитах не держит — их ещё не заняли.
+        try:
+            async with asyncio.timeout(read_timeout):
+                raw = await _read_limited(request, 8 * 1024)
+        except TimeoutError:
+            return _error(408, "Заявка отправлялась слишком долго.")
+        if raw is None:
+            return _error(413, "Заявка слишком большая.")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return _error(400, "Заявка должна быть в формате JSON.")
+        if not isinstance(data, dict):
+            return _error(400, "Пустая заявка.")
+        # Без верного токена страницы (form_token.py) заявка отклоняется и ни один лимит не тратит:
+        # скрипт, который шлёт заявки, не открывая сайт, не закроет форму настоящим посетителям.
+        used = tokens.take(data.get("token"), slug)
+        if used is None:
+            return _error(403, "Страница устарела: обновите её и отправьте заявку ещё раз.")
+        # Проверка и занятие мест — без await между ними: одновременные запросы не проскочат лимит разом.
+        if lead_limit.blocked(ip):
+            tokens.release(used)
+            return _error(429, "Слишком много заявок. Попробуйте позже.")
         if site_limit.blocked(slug):
+            tokens.release(used)
             if not site_alerts.blocked(slug):         # в журнал и админу — раз в час на сайт, не на каждый запрос
                 site_alerts.hit(slug)
                 log.warning("заявки на сайт %s: лимит %s в час набран, новые отклоняются", slug, site_limit.limit)
                 on_admin_action(f"⚠️ Сайт клиента {slug}: {site_limit.limit} заявок за час, новые отклоняются до конца часа.\n"
                                 "Похоже на бота. Посетителям форма предлагает написать владельцу напрямую.")
             return _error(429, "Слишком много заявок. Попробуйте позже.")
-        # Места занимаются сразу, до первого await: одновременные запросы не проскочат лимит разом.
         ip_stamp, site_stamp = lead_limit.hit(ip), site_limit.hit(slug)
-        keep_ip = keep_site = False
+        keep_ip = keep_site = keep_token = False
         try:
             project = await store.by_slug(slug)
             if project is None or not project.version:
                 return _error(404, "Сайт не найден.")
-            try:
-                async with asyncio.timeout(read_timeout):  # медленная отправка не держит место в лимитах дольше
-                    raw = await _read_limited(request, 8 * 1024)
-            except TimeoutError:
-                return _error(408, "Заявка отправлялась слишком долго.")
-            if raw is None:
-                return _error(413, "Заявка слишком большая.")
-            try:
-                data = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return _error(400, "Заявка должна быть в формате JSON.")
-            if not isinstance(data, dict):
-                return _error(400, "Пустая заявка.")
             if data.get("website"):                   # скрытое поле: его заполняют только боты
-                keep_ip = True                        # лимит адреса тратит, лимит сайта — нет
-                return web.json_response({"ok": True})
+                keep_ip = keep_token = True           # лимит адреса тратит, лимит сайта — нет
+                return web.json_response({"ok": True, "token": tokens.issue(slug)})
             name, phone, message = _clean(data.get("name"), 80), _clean(data.get("phone"), 30), _clean(data.get("message"), 1000)
             if not name or sum(ch.isdigit() for ch in phone) < 7:
                 return _error(400, "Нужны имя и телефон.")
-            keep_ip = keep_site = True
+            keep_ip = keep_site = keep_token = True
             await store.add_lead(project.id, name, phone, message)
             wake_worker()
-            return web.json_response({"ok": True})
+            # Новый токен — для следующей заявки с этой же открытой страницы
+            return web.json_response({"ok": True, "token": tokens.issue(slug)})
         finally:
             if not keep_site:
                 site_limit.undo(slug, site_stamp)
             if not keep_ip:
                 lead_limit.undo(ip, ip_stamp)
+            if not keep_token:
+                tokens.release(used)
 
     # ---------- страница совета ----------
     async def council_page(request: web.Request) -> web.StreamResponse:
         return web.FileResponse(PAGE, headers={"Cache-Control": "no-cache", "Content-Type": "text/html; charset=utf-8"})
+
+    async def council_js(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(PAGE_JS, headers={"Cache-Control": "no-cache",
+                                                  "Content-Type": "text/javascript; charset=utf-8"})
 
     async def project_page(request: web.Request) -> web.StreamResponse:
         if not TOKEN.match(request.match_info["token"]):
             raise web.HTTPNotFound()
         return await council_page(request)
 
-    @admin_only
+    async def council_login(request: web.Request) -> web.Response:
+        """Пароль (в Authorization, с теми же лимитами неудач, что у служебного API) меняется на куки сессии.
+        HttpOnly — скрипт страницы её не прочтёт; SameSite=Strict — чужой сайт её не отправит; Secure — только HTTPS."""
+        denied = await check_admin(request)
+        if denied is not None:
+            return denied
+        response = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+        response.set_cookie(SESSION_COOKIE, sessions.start(), max_age=int(sessions.ttl), path=SESSION_PATH,
+                            secure=True, httponly=True, samesite="Strict")
+        return response
+
+    @council_only
     async def council_state(request: web.Request) -> web.Response:
         projects = await store.list_projects(50)
         return web.json_response({
@@ -216,7 +296,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
             "lessons": (await store.all_lessons(100)), "tasks": (await store.tasks(None, 60)),
         }, headers={"Cache-Control": "no-store"})
 
-    @admin_only
+    @council_only
     async def council_feed(request: web.Request) -> web.Response:
         try:
             after = int(request.query.get("after", "0"))
@@ -319,6 +399,9 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
 
     r = app.router
     if public:
+        # Скрипт совета нужен и странице проекта по ссылке, и /council с машины админки: тот же домен,
+        # и Caddy отдаёт /studio/* с машины сайта. Секретов в нём нет — данные он берёт из API по паролю
+        r.add_get("/studio/council.js", council_js)
         r.add_get("/sites/{slug}", site_redirect)
         r.add_get("/sites/{slug}/", site)
         r.add_get(r"/sites/{slug}/v{version:\d{1,4}}", site)
@@ -328,6 +411,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         r.add_get("/api/news", list_news)
     if admin:
         r.add_get("/council", council_page)
+        r.add_post("/api/council/login", council_login)
         r.add_get("/api/council/state", council_state)
         r.add_get("/api/council/feed", council_feed)
         r.add_post("/api/studio/projects", create_project)

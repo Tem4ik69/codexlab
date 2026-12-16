@@ -28,7 +28,8 @@ PAGE = '<!doctype html><html><body><script type="application/json" id="site-data
 PUBLIC = [("GET", "/"), ("GET", "/prices"), ("GET", "/robots.txt"), ("GET", "/sitemap.xml"), ("GET", "/api/rate"),
           ("POST", "/api/order"), ("POST", "/api/event"), ("GET", "/sites/demo/"), ("POST", "/api/sites/demo/lead"),
           ("GET", "/studio/p/token"), ("GET", "/api/news")]
-ADMIN = [("POST", "/api/publish"), ("GET", "/council"), ("GET", "/api/council/state"), ("GET", "/api/council/feed"),
+ADMIN = [("POST", "/api/publish"), ("GET", "/council"), ("POST", "/api/council/login"), ("GET", "/api/council/state"),
+         ("GET", "/api/council/feed"),
          ("POST", "/api/studio/projects"), ("POST", "/api/studio/projects/1/revise"), ("POST", "/api/studio/projects/1/rate"),
          ("POST", "/api/news")]
 
@@ -164,6 +165,9 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
         self.token = project.token
         await NewsStore(owner).add_news("Новость", "Текст новости")
 
+        fast = mock.patch("app.studio.form_token.MIN_AGE", 0)      # заявка сразу после загрузки страницы
+        fast.start()
+        self.addCleanup(fast.stop)
         self.web_db = Database(make_conninfo(test_url(), user="codexlab_web", password=WEB_ROLE_PASSWORD), max_size=2)
         await self.web_db.open(migrate=False)
         self.addAsyncCleanup(self.web_db.close)
@@ -186,6 +190,8 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
                  ("POST", "/api/sites/bakery/lead", {"name": "Аня", "phone": "+998901234567", "message": "Торт"})]
         origin = str(self.client.make_url("")).rstrip("/")
         page = {"Origin": origin, "Referer": f"{origin}/sites/bakery/"}             # заявку сайта шлёт его страница
+        html = await (await self.client.get("/sites/bakery/")).text()
+        calls[-1][2]["token"] = re.search(r'name="wl-form-token" content="([^"]+)"', html).group(1)   # токен формы со страницы
         for method, path, body in calls:
             with self.subTest(method=method, path=path):
                 response = await self.client.request(method, path, json=body, headers=page if path.endswith("/lead") else None)

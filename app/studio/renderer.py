@@ -356,6 +356,20 @@ def render_site(raw_spec: dict, *, slug: str = "", lead_endpoint: str = "") -> s
             f'<script type="application/json" id="wl-data">{data_json}</script><script id="wl-runtime">{RUNTIME_JS}</script></body></html>')
 
 
+_RUNTIME_BLOCK = re.compile(r'<script id="wl-runtime">.*?</script>', re.S)
+
+
+def serve_site(html: str, form_token: str) -> str:
+    """Сохранённый сайт клиента — к отдаче посетителю.
+
+    Скрипт runtime подменяется текущим: CSP (site_csp) разрешает только его хеш, и сайт, собранный до обновления
+    runtime.js, иначе остался бы без скриптов. В <head> добавляется одноразовый токен формы заявки (form_token.py)."""
+    html = _RUNTIME_BLOCK.sub(lambda m: f'<script id="wl-runtime">{RUNTIME_JS}</script>', html, count=1)
+    meta = f'<meta name="wl-form-token" content="{escape(form_token)}">'
+    head = html.find("</head>")
+    return html[:head] + meta + html[head:] if head >= 0 else meta + html
+
+
 def site_csp() -> str:
     """Политика для сайтов клиентов: из скриптов разрешён только наш runtime, внешние запросы — только на свой сервер."""
     return ("default-src 'self'; script-src '" + RUNTIME_HASH + "'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "

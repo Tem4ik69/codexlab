@@ -177,9 +177,15 @@
     };
     if (!data.lead || location.protocol === "file:") { fallback(); return; }
     btn.disabled = true;
+    /* одноразовый токен формы: сервер кладёт его в страницу, после заявки присылает новый */
+    var tokenMeta = document.querySelector('meta[name="wl-form-token"]');
+    payload.token = tokenMeta ? tokenMeta.content : "";
     fetch(data.lead, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
       .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-      .then(function () { note.textContent = t.sent || "Спасибо!"; note.className = "form-note ok"; form.reset(); })
+      .then(function (d) {
+        if (tokenMeta && d && typeof d.token === "string") tokenMeta.content = d.token;
+        note.textContent = t.sent || "Спасибо!"; note.className = "form-note ok"; form.reset();
+      })
       .catch(function () { note.textContent = t.failed || "Не получилось отправить"; note.className = "form-note"; fallback(); })
       .then(function () { btn.disabled = false; });
   });
