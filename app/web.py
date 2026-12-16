@@ -208,6 +208,18 @@ def _parse_ip(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | N
     return ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
 
 
+def _internal(request: web.Request) -> bool:
+    """Запрос изнутри: не через прокси и с адреса этой машины или частной сети.
+
+    Caddy всегда ставит X-Forwarded-For (deploy/uzcloud/caddy/Caddyfile), поэтому посетитель из интернета сюда
+    не попадёт даже через Caddy на этой же машине. Изнутри — проверки выкладки и watch.sh (curl на 127.0.0.1 и на
+    частный адрес машины админки), HEALTHCHECK образа."""
+    if request.headers.get("X-Forwarded-For") is not None or request.headers.get("Forwarded") is not None:
+        return False
+    ip = _parse_ip(request.remote or "")
+    return ip is not None and (ip.is_loopback or ip.is_private)
+
+
 def _rate_key(address: str) -> str:
     """Ключ для ограничений частоты. IPv6 считаем по сети /64: провайдер выдаёт её целиком одному клиенту,
     и иначе можно было бы обходить лимиты (и подбирать пароль), просто меняя адрес внутри своей сети."""
@@ -386,6 +398,10 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         return web.FileResponse(path, headers={"Cache-Control": "no-cache", "Content-Type": f"{kind}; charset=utf-8"})
 
     async def health(request: web.Request) -> web.Response:
+        # Снаружи — только «жив» и имя приложения (по нему site/index.html узнаёт свой сервер заявок).
+        # Роль машины, публикация, бот, студия и фоновые задачи — только изнутри (_internal).
+        if not _internal(request):
+            return web.json_response({"app": "codexlab-site", "ok": True}, headers={"Cache-Control": "no-store"})
         live = await site.page()
         data = {"app": "codexlab-site", "ok": True, "role": cfg.role, "publish": cfg.publish_enabled, "bot": bot_enabled,
                 "site": live.source if live else "none"}

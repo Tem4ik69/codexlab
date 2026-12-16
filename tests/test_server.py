@@ -123,8 +123,12 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("site-js", await response.text())
         self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
         self.assertIn("frame-src https://www.google.com https://maps.google.com;", response.headers["Content-Security-Policy"])   # карта на «О нас»
-        health = await (await self.client.get("/api/health")).json()
+        health = await (await self.client.get("/api/health")).json()                # изнутри (127.0.0.1) — подробно
         self.assertEqual(health, {"app": "codexlab-site", "ok": True, "role": "all", "publish": True, "bot": False, "site": "git"})
+        for proxied in ({"X-Forwarded-For": "203.0.113.5"}, {"X-Forwarded-For": "127.0.0.1"}, {"Forwarded": "for=10.0.0.1"}):
+            with self.subTest(headers=proxied):                                      # через Caddy — только «жив»
+                outside = await (await self.client.get("/api/health", headers=proxied)).json()
+                self.assertEqual(outside, {"app": "codexlab-site", "ok": True})
 
     async def test_site_csp_allows_only_own_scripts(self) -> None:
         boot, code = "document.documentElement.dataset.x='1'", "(() => { window.ok = 1 })()"

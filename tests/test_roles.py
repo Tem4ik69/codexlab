@@ -18,7 +18,7 @@ from app.db import MIGRATIONS, Database, Listener
 from app.news import NewsStore
 from app.storage import Storage
 from app.studio.store import StudioStore
-from app.web import StudioContext, client_ip, create_app
+from app.web import StudioContext, _internal, client_ip, create_app
 from pgdb import database_for, needs_database, test_url
 
 PASSWORD = "очень-длинный-пароль-123"
@@ -63,6 +63,17 @@ class ClientIpTest(unittest.TestCase):
         self.assertEqual(client_ip(request("10.0.0.6", "5.6.7.8"), True, trusted=trusted), "10.0.0.6")      # чужая машина — не верим
         self.assertEqual(client_ip(request("10.0.0.5", "5.6.7.8"), False, trusted=trusted), "10.0.0.5")     # TRUST_PROXY=0 — не верим никому
         self.assertEqual(client_ip(request("10.0.0.5", "5.6.7.8"), True), "10.0.0.5")                      # список пуст — только 127.0.0.1
+
+    def test_health_details_only_from_inside(self) -> None:
+        """Подробный /api/health — только запросу не через прокси с этой машины или из частной сети."""
+        request = lambda remote, **headers: SimpleNamespace(remote=remote, headers=headers)
+        self.assertTrue(_internal(request("127.0.0.1")))                     # watch.sh, HEALTHCHECK образа
+        self.assertTrue(_internal(request("10.0.0.5")))                      # машина сайта → машина админки
+        self.assertTrue(_internal(request("::1")))
+        self.assertFalse(_internal(request("8.8.8.8")))                      # сервер открыт наружу напрямую
+        self.assertFalse(_internal(request("127.0.0.1", **{"X-Forwarded-For": "203.0.113.7"})))   # через Caddy
+        self.assertFalse(_internal(request("127.0.0.1", Forwarded="for=203.0.113.7")))
+        self.assertFalse(_internal(request(None)))
 
 
 @needs_database
