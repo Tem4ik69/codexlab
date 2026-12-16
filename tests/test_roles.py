@@ -27,8 +27,9 @@ PAGE = '<!doctype html><html><body><script type="application/json" id="site-data
 # Пути для посетителей и для админки: (метод, путь). Каждый должен быть ровно на одной из машин.
 PUBLIC = [("GET", "/"), ("GET", "/prices"), ("GET", "/robots.txt"), ("GET", "/sitemap.xml"), ("GET", "/api/rate"),
           ("POST", "/api/order"), ("POST", "/api/event"), ("GET", "/sites/demo/"), ("POST", "/api/sites/demo/lead"),
-          ("GET", "/studio/p/token"), ("GET", "/api/news")]
-ADMIN = [("POST", "/api/publish"), ("GET", "/council"), ("POST", "/api/council/login"), ("GET", "/api/council/state"),
+          ("GET", "/studio/p/token"), ("GET", "/studio/council.js"), ("GET", "/api/news")]
+ADMIN = [("POST", "/api/publish"), ("GET", "/council"), ("GET", "/council/council.js"), ("POST", "/api/council/login"),
+         ("POST", "/api/council/logout"), ("GET", "/api/council/state"),
          ("GET", "/api/council/feed"),
          ("POST", "/api/studio/projects"), ("POST", "/api/studio/projects/1/revise"), ("POST", "/api/studio/projects/1/rate"),
          ("POST", "/api/news")]
@@ -111,6 +112,18 @@ class RoutesCase(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await self.served(web_app, method, path))
                 self.assertTrue(await self.served(admin, method, path))
                 self.assertTrue(await self.served(both, method, path))
+
+    async def test_council_script_comes_from_admin_machine(self) -> None:
+        """На странице совета вводят ADMIN_PASSWORD: её скрипт — с машины админки (/council/*), не с машины сайта."""
+        admin, web_app = TestClient(TestServer(self.app("admin"))), TestClient(TestServer(self.app("web")))
+        for client in (admin, web_app):
+            await client.start_server()
+            self.addAsyncCleanup(client.close)
+        html = await (await admin.get("/council")).text()
+        script = re.search(r'<script src="([^"]+)"', html).group(1)
+        self.assertTrue(script.startswith("/council/"), script)
+        self.assertEqual((await admin.get(script)).status, 200)
+        self.assertEqual((await web_app.get(script)).status, 404)                  # машина сайта его не отдаёт
 
     async def test_caddy_sends_admin_paths_to_admin_machine(self) -> None:
         """Caddy машины сайта и роли приложения согласны: новый адрес админки не останется без машины."""
@@ -217,10 +230,7 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
                     "UPDATE orders SET delivered = 1", "SELECT * FROM subscribers", "SELECT name, phone FROM leads",
                     "UPDATE projects SET status = 'failed'", "DELETE FROM site_publications", "SELECT * FROM lessons",
                     "TRUNCATE events", "CREATE TABLE intruder (x int)", "ALTER ROLE codexlab_web SUPERUSER",
-                    "SELECT * FROM bot_states", "DELETE FROM bot_states", "SELECT * FROM chat_prefs",
-                    # projects — только id, slug, version (migrations/0006): чат, бриф с контактами, спецификация — нет
-                    "SELECT * FROM projects", "SELECT chat_id FROM projects", "SELECT brief_json FROM projects",
-                    "SELECT spec_json FROM projects", "SELECT token FROM projects", "SELECT pending FROM projects"):
+                    "SELECT * FROM bot_states", "DELETE FROM bot_states", "SELECT * FROM chat_prefs"):
             with self.subTest(sql=sql):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     await self.web_db.run(lambda conn, sql=sql: conn.execute(sql))

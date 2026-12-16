@@ -68,6 +68,17 @@ def _message(row: dict[str, Any]) -> dict[str, Any]:
             "reply_to": row["reply_to"], "created_at": row["created_at"]}
 
 
+def _no_nul(value: Any) -> Any:
+    """Бриф без символа NUL: jsonb его не принимает, и карточка проекта (project_cards) осталась бы без названия."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {_no_nul(k): _no_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_no_nul(v) for v in value]
+    return value
+
+
 def _insert_project(conn: Conn, brief: dict[str, Any], slug_base: str, chat_id: int) -> Project:
     slug, n = slug_base, 1
     while conn.execute("SELECT 1 FROM projects WHERE slug = %s", (slug,)).fetchone():
@@ -76,7 +87,7 @@ def _insert_project(conn: Conn, brief: dict[str, Any], slug_base: str, chat_id: 
     now = utc_now()
     row = conn.execute("INSERT INTO projects (token, slug, chat_id, brief_json, created_at, updated_at) "
                        "VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
-                       (secrets.token_urlsafe(16), slug, chat_id, json.dumps(brief, ensure_ascii=False), now, now)).fetchone()
+                       (secrets.token_urlsafe(16), slug, chat_id, json.dumps(_no_nul(brief), ensure_ascii=False), now, now)).fetchone()
     assert row is not None
     return _project(row)
 

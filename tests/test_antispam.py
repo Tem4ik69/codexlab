@@ -408,6 +408,42 @@ class SiteLeadCase(unittest.IsolatedAsyncioTestCase):
                                      json={"name": "Аня", "phone": "+998901234567", "token": self.tokens.issue("bakery")})
         self.assertEqual(response.status, 200)                                              # лимит 1 — место вернулось
 
+    async def test_slow_senders_per_address_are_capped(self) -> None:
+        """Тело заявки читается до лимитов, поэтому незаконченных отправок с адреса — не больше двух."""
+        app = web.Application()
+
+        async def no_admin(request: web.Request) -> web.Response | None:
+            return None
+        setup_studio(app, store=self.store, studio=SimpleNamespace(), news=None, check_admin=no_admin,
+                     client_ip=lambda request: request.headers.get("X-Test-IP", "1.1.1.1"),
+                     limiter=lambda limit, window: RateLimiter(limit, window), wake_worker=lambda: None,
+                     wake_news=lambda: None, admin=False, read_timeout=60, form_tokens=self.tokens)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        url = client.make_url("/api/sites/bakery/lead")
+        origin = f"http://{url.host}:{url.port}"
+        writers = []
+        for _ in range(2):
+            reader, writer = await asyncio.open_connection(url.host, url.port)
+            writer.write((f"POST {url.path} HTTP/1.1\r\nHost: {url.host}:{url.port}\r\nOrigin: {origin}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n").encode() + b'{"name": ')
+            await writer.drain()
+            writers.append((reader, writer))
+        await asyncio.sleep(0.3)
+        try:
+            body = {"name": "Аня", "phone": "+998901234567", "token": self.tokens.issue("bakery")}
+            self.assertEqual((await client.post(url.path, json=body, headers={"Origin": origin})).status, 429)
+            other = await client.post(url.path, json=body, headers={"Origin": origin, "X-Test-IP": "2.2.2.2"})
+            self.assertEqual(other.status, 200)                                             # другой адрес — как обычно
+            for reader, _ in writers:                                                       # чтение обрезано за 3 с
+                self.assertTrue((await asyncio.wait_for(reader.read(200), 6)).startswith(b"HTTP/1.1 408"))
+        finally:
+            for _, writer in writers:
+                writer.close()
+        self.assertEqual((await client.post(url.path, headers={"Origin": origin},
+                                            json={**body, "token": self.tokens.issue("bakery")})).status, 200)
+
     def test_from_site_page(self) -> None:
         def ok(host: str = "codexlab.uz", **headers: str) -> bool:
             request = make_mocked_request("POST", "/api/sites/bakery/lead", headers={"Host": host, **headers})

@@ -33,6 +33,11 @@ SESSION_COOKIE = "council_session"
 SESSION_PATH = "/api/council"        # куки уходит только API совета, не страницам сайтов клиентов
 SESSION_TTL = 12 * 3600
 SESSION_MAX = 64                     # столько сессий помним; новая сверх — вытесняет самую старую
+# Скрипт страницы совета — с машины админки (/council/* Caddy ведёт туда): на этой странице вводят ADMIN_PASSWORD,
+# и машина сайта не должна иметь возможности подменить её скрипт. Странице проекта по ссылке (машина сайта) — своя копия.
+ADMIN_JS_PATH, PUBLIC_JS_PATH = "/council/council.js", "/studio/council.js"
+LEAD_READ_TIMEOUT = 3.0              # секунд на тело заявки с сайта клиента: форма шлёт меньше 2 КБ
+LEAD_READING_PER_IP = 2              # одновременных незаконченных отправок с адреса — читаем до лимитов, поэтому ограничены
 SLUG = re.compile(r"^[a-z0-9-]{1,48}$")
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{10,40}$")
 
@@ -122,6 +127,10 @@ class Sessions:
         self._live[self._key(value)] = now + self.ttl
         return value
 
+    def end(self, value: str | None) -> None:
+        if value and len(value) <= 100:
+            self._live.pop(self._key(value), None)
+
     def valid(self, value: str | None) -> bool:
         if not value or len(value) > 100:
             return False
@@ -164,6 +173,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
     """Адреса студии. public — для посетителей (сайты клиентов, заявки с них, страница проекта по ссылке, новости),
     admin — совет агентов и служебное API по паролю. На двух машинах первые — на машине сайта, вторые — админки."""
     lead_limit = limiter(5, 600)              # 5 заявок за 10 минут с одного адреса на сайты клиентов
+    lead_reading: dict[str, int] = {}         # адрес → сколько его заявок сейчас читается (до лимитов)
     # и 100 в час на один сайт со всех адресов. Считаются только сохранённые заявки. Порог заметно выше того, что
     # успевает один адрес (30 в час), — один отправитель сайт не закроет. Если лимит набран, форма сайта получает
     # отказ и сама предлагает написать владельцу в Telegram или на почту — клиент не теряется.
@@ -219,12 +229,20 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
             return _error(403, "Заявку можно отправить только со страницы сайта.")
         if lead_limit.blocked(ip):
             return _error(429, "Слишком много заявок. Попробуйте позже.")
-        # Тело — до лимитов: в нём токен формы. Медленная отправка мест в лимитах не держит — их ещё не заняли.
+        # Тело — до лимитов: в нём токен формы. Поэтому чтение коротко (LEAD_READ_TIMEOUT), а одновременных
+        # незаконченных отправок с адреса — не больше LEAD_READING_PER_IP: медленными соединениями не завалить.
+        if lead_reading.get(ip, 0) >= LEAD_READING_PER_IP:
+            return _error(429, "Слишком много заявок. Попробуйте позже.")
+        lead_reading[ip] = lead_reading.get(ip, 0) + 1
         try:
-            async with asyncio.timeout(read_timeout):
+            async with asyncio.timeout(min(read_timeout, LEAD_READ_TIMEOUT)):
                 raw = await _read_limited(request, 8 * 1024)
         except TimeoutError:
             return _error(408, "Заявка отправлялась слишком долго.")
+        finally:
+            lead_reading[ip] -= 1
+            if not lead_reading[ip]:
+                del lead_reading[ip]
         if raw is None:
             return _error(413, "Заявка слишком большая.")
         try:
@@ -278,8 +296,12 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
                 tokens.release(used)
 
     # ---------- страница совета ----------
+    def council_html(script: str) -> web.Response:
+        html = PAGE.read_text(encoding="utf-8").replace(f'src="{ADMIN_JS_PATH}"', f'src="{script}"', 1)
+        return web.Response(text=html, content_type="text/html", charset="utf-8", headers={"Cache-Control": "no-cache"})
+
     async def council_page(request: web.Request) -> web.StreamResponse:
-        return web.FileResponse(PAGE, headers={"Cache-Control": "no-cache", "Content-Type": "text/html; charset=utf-8"})
+        return council_html(ADMIN_JS_PATH)
 
     async def council_js(request: web.Request) -> web.StreamResponse:
         return web.FileResponse(PAGE_JS, headers={"Cache-Control": "no-cache",
@@ -288,7 +310,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
     async def project_page(request: web.Request) -> web.StreamResponse:
         if not TOKEN.match(request.match_info["token"]):
             raise web.HTTPNotFound()
-        return await council_page(request)
+        return council_html(PUBLIC_JS_PATH)
 
     async def council_login(request: web.Request) -> web.Response:
         """Пароль (в Authorization, с теми же лимитами неудач, что у служебного API) меняется на куки сессии.
@@ -299,6 +321,13 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         response = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
         response.set_cookie(SESSION_COOKIE, sessions.start(), max_age=int(sessions.ttl), path=SESSION_PATH,
                             secure=True, httponly=True, samesite="Strict")
+        return response
+
+    async def council_logout(request: web.Request) -> web.Response:
+        """Выход: сессия забывается на сервере, куки стирается."""
+        sessions.end(request.cookies.get(SESSION_COOKIE))
+        response = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+        response.del_cookie(SESSION_COOKIE, path=SESSION_PATH, secure=True, httponly=True, samesite="Strict")
         return response
 
     @council_only
@@ -412,9 +441,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
 
     r = app.router
     if public:
-        # Скрипт совета нужен и странице проекта по ссылке, и /council с машины админки: тот же домен,
-        # и Caddy отдаёт /studio/* с машины сайта. Секретов в нём нет — данные он берёт из API по паролю
-        r.add_get("/studio/council.js", council_js)
+        r.add_get(PUBLIC_JS_PATH, council_js)          # страница проекта по ссылке
         r.add_get("/sites/{slug}", site_redirect)
         r.add_get("/sites/{slug}/", site)
         r.add_get(r"/sites/{slug}/v{version:\d{1,4}}", site)
@@ -424,7 +451,9 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         r.add_get("/api/news", list_news)
     if admin:
         r.add_get("/council", council_page)
+        r.add_get(ADMIN_JS_PATH, council_js)           # страница совета: скрипт — только с машины админки
         r.add_post("/api/council/login", council_login)
+        r.add_post("/api/council/logout", council_logout)
         r.add_get("/api/council/state", council_state)
         r.add_get("/api/council/feed", council_feed)
         r.add_post("/api/studio/projects", create_project)

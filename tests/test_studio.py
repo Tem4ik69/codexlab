@@ -389,13 +389,37 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
         page = await self.client.get("/council")
         html = await page.text()
         self.assertNotRegex(html, r"<script(?![^>]*\ssrc=)[^>]*>")                       # встроенных скриптов нет
-        self.assertIn('<script src="/studio/council.js"', html)
+        self.assertIn('<script src="/council/council.js"', html)
         script_src = page.headers["Content-Security-Policy"].split("script-src")[1].split(";")[0]
         self.assertEqual(script_src.strip(), "'self'")
-        js = await self.client.get("/studio/council.js")
-        self.assertEqual(js.status, 200)
-        self.assertIn("javascript", js.headers["Content-Type"])
-        self.assertNotIn("sessionStorage.setItem", await js.text())                       # пароль в браузере не хранится
+        for path in ("/council/council.js", "/studio/council.js"):
+            js = await self.client.get(path)
+            self.assertEqual(js.status, 200)
+            self.assertIn("javascript", js.headers["Content-Type"])
+            self.assertNotIn("sessionStorage.setItem", await js.text())                   # пароль в браузере не хранится
+        project = await self.store.create_project(BRIEF, "bodom")
+        public = await (await self.client.get(f"/studio/p/{project.token}")).text()
+        self.assertIn('<script src="/studio/council.js"', public)                       # странице по ссылке — своя копия
+
+    async def test_card_survives_brief_jsonb_cannot_parse(self) -> None:
+        """Бриф с \\u0000 (старые записи) jsonb не принимает: карточка не падает, а новый бриф пишется без NUL."""
+        project = await self.store.create_project({"business": "Nur\x00 Beauty", "niche": "салон"}, "nur")
+        card = await self.store.card_by_slug("nur")
+        self.assertEqual((card.name, card.niche), ("Nur Beauty", "салон"))
+        await self.store._run(lambda c: c.execute("UPDATE projects SET brief_json = %s WHERE id = %s",
+                                                  ('{"business": "a\\u0000b", "note": "\\\\u0000"}', project.id)))
+        card = await self.store.card_by_slug("nur")
+        self.assertEqual((card.name, card.niche, card.style), ("nur", "", ""))
+
+    async def test_council_logout(self) -> None:
+        login = await self.client.post("/api/council/login", headers=self.auth)
+        session = {"Cookie": f"council_session={login.cookies['council_session'].value}"}
+        self.assertEqual((await self.client.get("/api/council/state", headers=session)).status, 200)
+        out = await self.client.post("/api/council/logout", headers=session)
+        self.assertEqual(out.status, 200)
+        self.assertIn("council_session=", out.headers["Set-Cookie"])
+        self.assertIn("Max-Age=0", out.headers["Set-Cookie"])                            # куки стирается
+        self.assertEqual((await self.client.get("/api/council/state", headers=session)).status, 401)   # и на сервере забыта
 
     async def test_reissue_project_link(self) -> None:
         """Ссылка клиента бессрочная, поэтому её можно перевыпустить: прежняя сразу перестаёт открываться."""
