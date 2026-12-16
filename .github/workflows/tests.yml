@@ -48,8 +48,9 @@ jobs:
             -e ROBOTS_HEADER='X-Robots-Tag "noindex, nofollow"' \
             -v "$PWD/deploy/uzcloud/caddy:/etc/caddy:ro" "$image" \
             caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      # Образ — по digest, как действия по SHA: тег можно передвинуть на чужой образ
       - name: Workflow
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7@sha256:887a259a5a534f3c4f36cb02dca341673c6089431057242cdc931e9f133147e9 -color
 
   # С базой: хранилища, сервер, роли машин, студия — на настоящем PostgreSQL; и образ Docker
   tests:

@@ -389,6 +389,11 @@ jobs:
             put YANDEX_VERIFICATION "$YANDEX_VERIFICATION"
             put BING_SITE_VERIFICATION "$BING_SITE_VERIFICATION"
           }
+          # Короче 16 символов машина админки не запустится (app/config.py) — стоп до записи настроек
+          if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -lt 16 ]; then
+            echo "::error::Секрет ADMIN_PASSWORD короче 16 символов — задайте длинный случайный пароль"
+            exit 1
+          fi
           # Машине сайта — ни бота, ни пароля админки, ни ключей: они ей не нужны
           { common; put INDEXNOW 0; } | ssh web 'umask 077; mkdir -p /opt/codexlab/env; cat > /opt/codexlab/env/app.env'
           {
@@ -493,12 +498,22 @@ jobs:
             sleep 5
           done
           health=$(curl -fsS "$url/api/health") || { echo "::error::$url/api/health не отвечает — DNS указывает на $HOST?"; exit 1; }
-          role=$(jq -r .role <<< "$health")
-          if [ "$role" != web ]; then
-            echo "::error::$url/api/health: роль «$role», а должна быть web"
+          # Снаружи /api/health отвечает только «жив» (app/web.py): роль и прочее — изнутри машины
+          if [ "$(jq -r '.ok and .app == "codexlab-site"' <<< "$health")" != true ]; then
+            echo "::error::$url/api/health отвечает не сервером Codex Lab: $health"
             exit 1
           fi
-          echo "$url/api/health — сайт: $(jq -r .site <<< "$health"), бот: $(jq -r .bot <<< "$health")"
+          if [ "$(jq 'has("role")' <<< "$health")" != false ]; then
+            echo "::error::$url/api/health рассказывает наружу роль машины и настройки: Caddy не ставит X-Forwarded-For?"
+            exit 1
+          fi
+          inside=$(ssh web "curl -fsS http://127.0.0.1:8080/api/health")
+          role=$(jq -r .role <<< "$inside")
+          if [ "$role" != web ]; then
+            echo "::error::Машина сайта: /api/health отвечает ролью «$role», а должна быть web"
+            exit 1
+          fi
+          echo "$url/api/health — сайт: $(jq -r .site <<< "$inside"), бот: $(jq -r .bot <<< "$inside")"
           for path in / /prices /robots.txt /sitemap.xml; do
             status=$(curl -s -o /dev/null -w '%{http_code}' "$url$path")
             echo "$url$path — $status"

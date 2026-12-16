@@ -18,6 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from app.bot import Notifier
 from app.site_content import SiteContent
 from app.storage import Order
+from app.studio.form_token import FormTokens
 from app.studio.web import from_site_page, setup_studio
 from app.web import RateLimiter, create_app
 from test_server import PAGE, make_config, order_body
@@ -261,7 +262,7 @@ class FakeSites:
         self.gate: asyncio.Event | None = None
         self.lookups = 0
 
-    async def by_slug(self, slug: str):
+    async def card_by_slug(self, slug: str):
         self.lookups += 1
         if self.gate is not None:
             await self.gate.wait()
@@ -279,10 +280,12 @@ class SiteLeadCase(unittest.IsolatedAsyncioTestCase):
 
         async def no_admin(request: web.Request) -> web.Response | None:
             return None
+        self.now = 1_000_000.0
+        self.tokens = FormTokens(min_age=0, clock=lambda: self.now)
         setup_studio(app, store=self.store, studio=SimpleNamespace(), news=None, check_admin=no_admin,
                      client_ip=lambda request: request.headers.get("X-Test-IP", "1.1.1.1"),
                      limiter=lambda limit, window: RateLimiter(limit, window), wake_worker=lambda: None,
-                     wake_news=lambda: None, on_admin_action=self.alerts.append, admin=False)
+                     wake_news=lambda: None, on_admin_action=self.alerts.append, admin=False, form_tokens=self.tokens)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
@@ -292,8 +295,40 @@ class SiteLeadCase(unittest.IsolatedAsyncioTestCase):
         return {"Origin": self.origin, "Referer": f"{self.origin}/sites/{slug}/", "X-Test-IP": ip}
 
     async def lead(self, slug: str, headers: dict[str, str], **body: str) -> int:
-        data = {"name": "Аня", "phone": "+998901234567", **body}
+        """Заявка как от формы: с новым токеном страницы этого сайта, если тест не подставил свой."""
+        data = {"name": "Аня", "phone": "+998901234567", "token": self.tokens.issue(slug), **body}
         return (await self.client.post(f"/api/sites/{slug}/lead", json=data, headers=headers)).status
+
+    async def test_lead_needs_form_token_from_page(self) -> None:
+        """Скрипт без токена страницы или с чужим, старым, повторным токеном — 403, и лимиты он не тратит."""
+        for _ in range(150):                                                                   # больше лимита сайта (100)
+            self.assertEqual(await self.lead("bakery", self.page("bakery", "10.1.1.1"), token=""), 403)
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=self.tokens.issue("flowers")), 403)
+        forged = self.tokens.issue("bakery")
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=forged[:-2] + "xx"), 403)   # подпись не та
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=FormTokens().issue("bakery")), 403)  # чужой ключ
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token="bakery.1.é.x"), 403)   # не ASCII — 403, не 500
+        self.assertEqual(self.store.lookups, 0)                                                # до базы не дошло
+        once = self.tokens.issue("bakery")
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=once), 200)
+        self.assertEqual(await self.lead("bakery", self.page("bakery", "2.2.2.2"), token=once), 403)        # второй раз — нет
+        old = self.tokens.issue("bakery")
+        self.now += self.tokens.max_age + 1
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=old), 403)       # истёк
+        self.assertEqual(await self.lead("bakery", self.page("bakery", "10.1.1.1")), 200)      # 403 адрес не закрыли
+        self.assertEqual(len(self.store.leads), 2)
+
+    async def test_form_token_too_fresh_and_returned_after_bad_input(self) -> None:
+        self.tokens.min_age = 3
+        fresh = self.tokens.issue("bakery")
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=fresh), 403)     # быстрее человека
+        self.now += 3
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=fresh, phone="12"), 400)
+        response = await self.client.post("/api/sites/bakery/lead", json={"name": "Аня", "phone": "+998901234567", "token": fresh},
+                                          headers=self.page("bakery"))
+        self.assertEqual(response.status, 200)                                                 # ошибка ввода токен не тратит
+        self.now += 3
+        self.assertEqual(await self.lead("bakery", self.page("bakery"), token=(await response.json())["token"]), 200)  # новый — годится
 
     async def test_only_from_page_of_same_site(self) -> None:
         self.assertEqual(await self.lead("bakery", {}), 403)                                      # скрипт без заголовков
@@ -354,7 +389,8 @@ class SiteLeadCase(unittest.IsolatedAsyncioTestCase):
             return None
         setup_studio(app, store=self.store, studio=SimpleNamespace(), news=None, check_admin=no_admin,
                      client_ip=lambda request: "1.1.1.1", limiter=lambda limit, window: RateLimiter(1, window),
-                     wake_worker=lambda: None, wake_news=lambda: None, admin=False, read_timeout=0.2)
+                     wake_worker=lambda: None, wake_news=lambda: None, admin=False, read_timeout=0.2,
+                     form_tokens=self.tokens)
         client = TestClient(TestServer(app))
         await client.start_server()
         self.addAsyncCleanup(client.close)
@@ -368,9 +404,45 @@ class SiteLeadCase(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await asyncio.wait_for(reader.read(200), 5)).startswith(b"HTTP/1.1 408"))
         finally:
             writer.close()
-        response = await client.post("/api/sites/bakery/lead", json={"name": "Аня", "phone": "+998901234567"},
-                                     headers={"Origin": origin})
+        response = await client.post("/api/sites/bakery/lead", headers={"Origin": origin},
+                                     json={"name": "Аня", "phone": "+998901234567", "token": self.tokens.issue("bakery")})
         self.assertEqual(response.status, 200)                                              # лимит 1 — место вернулось
+
+    async def test_slow_senders_per_address_are_capped(self) -> None:
+        """Тело заявки читается до лимитов, поэтому незаконченных отправок с адреса — не больше двух."""
+        app = web.Application()
+
+        async def no_admin(request: web.Request) -> web.Response | None:
+            return None
+        setup_studio(app, store=self.store, studio=SimpleNamespace(), news=None, check_admin=no_admin,
+                     client_ip=lambda request: request.headers.get("X-Test-IP", "1.1.1.1"),
+                     limiter=lambda limit, window: RateLimiter(limit, window), wake_worker=lambda: None,
+                     wake_news=lambda: None, admin=False, read_timeout=60, form_tokens=self.tokens)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        url = client.make_url("/api/sites/bakery/lead")
+        origin = f"http://{url.host}:{url.port}"
+        writers = []
+        for _ in range(2):
+            reader, writer = await asyncio.open_connection(url.host, url.port)
+            writer.write((f"POST {url.path} HTTP/1.1\r\nHost: {url.host}:{url.port}\r\nOrigin: {origin}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n").encode() + b'{"name": ')
+            await writer.drain()
+            writers.append((reader, writer))
+        await asyncio.sleep(0.3)
+        try:
+            body = {"name": "Аня", "phone": "+998901234567", "token": self.tokens.issue("bakery")}
+            self.assertEqual((await client.post(url.path, json=body, headers={"Origin": origin})).status, 429)
+            other = await client.post(url.path, json=body, headers={"Origin": origin, "X-Test-IP": "2.2.2.2"})
+            self.assertEqual(other.status, 200)                                             # другой адрес — как обычно
+            for reader, _ in writers:                                                       # чтение обрезано за 3 с
+                self.assertTrue((await asyncio.wait_for(reader.read(200), 6)).startswith(b"HTTP/1.1 408"))
+        finally:
+            for _, writer in writers:
+                writer.close()
+        self.assertEqual((await client.post(url.path, headers={"Origin": origin},
+                                            json={**body, "token": self.tokens.issue("bakery")})).status, 200)
 
     def test_from_site_page(self) -> None:
         def ok(host: str = "codexlab.uz", **headers: str) -> bool:

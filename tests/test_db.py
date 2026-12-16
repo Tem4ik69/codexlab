@@ -79,6 +79,7 @@ DONE_STEPS = {
     "0003_studio_sites.sql": "0aae10c2dc4283b36c795b294a8ecf9afbfcbf85a775fb61e540e82a3661e6d6",
     "0004_web_role.sql": "300c191597f7663231d7ecc0f27230363e1de42929c00cfacae07abe92446349",
     "0005_bot_state.sql": "834d8837040744e022a489b1d9a34a36886fc7e528405d315a6ad83b43392912",
+    "0006_web_project_columns.sql": "0db1332f4e1db0ec0158df8c79f4bcc82f3121c65b3e292f51757d8414fff385",
 }
 
 

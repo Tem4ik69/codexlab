@@ -13,6 +13,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 from urllib.parse import quote
 
 from aiogram.types import Update
@@ -303,6 +304,9 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name)
         self.cfg = make_config(self.root)
         no_delay(self)                                          # 401 без пароля — без задержки
+        fast = mock.patch("app.studio.form_token.MIN_AGE", 0)  # заявка сразу после загрузки страницы — в проверках можно
+        fast.start()
+        self.addCleanup(fast.stop)
         storage = Storage(await database_for(self))
         await storage.init()
         self.store = StudioStore(await database_for(self))
@@ -339,22 +343,116 @@ class StudioWebCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/sites/nur-beauty/v1")).status, 200)
         self.assertEqual((await self.client.get("/sites/..%2F..%2Fstudio.sqlite3/")).status, 404)
 
+        async def form_token(slug: str = "nur-beauty") -> str:
+            """Токен формы — из страницы сайта, как его берёт runtime.js."""
+            html = await (await self.client.get(f"/sites/{slug}/")).text()
+            return re.search(r'<meta name="wl-form-token" content="([^"]+)">', html).group(1)
+
         lead = "/api/sites/nur-beauty/lead"
         origin = str(self.client.make_url("")).rstrip("/")
         page = {"Origin": origin, "Referer": f"{origin}/sites/nur-beauty/"}           # форма шлёт со страницы сайта
-        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998901234567"})).status, 403)
-        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "12"}, headers=page)).status, 400)
-        self.assertEqual((await self.client.post(lead, json={"name": "Бот", "phone": "+998901234567", "website": "spam"},
-                                                 headers=page)).status, 200)
-        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998 90 765 43 21", "message": "Запись"},
-                                                 headers=page)).status, 200)
+        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998901234567",
+                                                             "token": await form_token()})).status, 403)
+        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "+998901234567"}, headers=page)).status, 403)
+        self.assertEqual((await self.client.post(lead, json={"name": "Аня", "phone": "12", "token": await form_token()},
+                                                 headers=page)).status, 400)
+        self.assertEqual((await self.client.post(lead, json={"name": "Бот", "phone": "+998901234567", "website": "spam",
+                                                             "token": await form_token()}, headers=page)).status, 200)
+        sent = await self.client.post(lead, json={"name": "Аня", "phone": "+998 90 765 43 21", "message": "Запись",
+                                                  "token": await form_token()}, headers=page)
+        self.assertEqual(sent.status, 200)
+        self.assertIn("token", await sent.json())                                        # для следующей заявки с той же страницы
         nope = {"Origin": origin, "Referer": f"{origin}/sites/nope/"}
         self.assertEqual((await self.client.post("/api/sites/nope/lead", json={"name": "Аня", "phone": "+998901234567"},
-                                                 headers=nope)).status, 404)
+                                                 headers=nope)).status, 403)              # без токена — до базы не доходит
         leads = await self.store.pending_leads()
         self.assertEqual(leads, [])                                                       # проект из веб-панели: chat_id = 0
         rows = await self.store._run(lambda c: c.execute("SELECT name FROM leads").fetchall())
         self.assertEqual([r["name"] for r in rows], ["Аня"])                             # бот-ловушка не сохранилась
+
+    async def test_old_site_gets_current_runtime_and_form_token(self) -> None:
+        """Сайт, собранный до обновления runtime.js, получает текущий скрипт: иначе CSP по хешу его бы заблокировал."""
+        project = await self.store.create_project(BRIEF, "bodom")
+        old = render_site(full_spec(BRIEF), slug="bodom").replace('<script id="wl-runtime">', '<script id="wl-runtime">/*old*/', 1)
+        await self.store.save_site(project.id, 1, old)
+        await self.store.update(project.id, version=1, status="done")
+        page = await self.client.get("/sites/bodom/")
+        html = await page.text()
+        script = re.search(r'<script id="wl-runtime">(.*?)</script>', html, re.S).group(1)
+        self.assertEqual("sha256-" + base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode(), RUNTIME_HASH)
+        self.assertEqual(html.count('<meta name="wl-form-token"'), 1)
+        self.assertLess(html.index('name="wl-form-token"'), html.index("</head>"))
+        self.assertEqual(page.headers["Cache-Control"], "no-store")                     # токен в копии браузера не залёживается
+
+    async def test_council_page_script_is_a_file_allowed_by_csp(self) -> None:
+        """Встроенный скрипт /council заблокировал бы CSP (script-src 'self'): скрипт — отдельным файлом."""
+        page = await self.client.get("/council")
+        html = await page.text()
+        self.assertNotRegex(html, r"<script(?![^>]*\ssrc=)[^>]*>")                       # встроенных скриптов нет
+        self.assertIn('<script src="/council/council.js"', html)
+        script_src = page.headers["Content-Security-Policy"].split("script-src")[1].split(";")[0]
+        self.assertEqual(script_src.strip(), "'self'")
+        for path in ("/council/council.js", "/studio/council.js"):
+            js = await self.client.get(path)
+            self.assertEqual(js.status, 200)
+            self.assertIn("javascript", js.headers["Content-Type"])
+            self.assertNotIn("sessionStorage.setItem", await js.text())                   # пароль в браузере не хранится
+        project = await self.store.create_project(BRIEF, "bodom")
+        public = await (await self.client.get(f"/studio/p/{project.token}")).text()
+        self.assertIn('<script src="/studio/council.js"', public)                       # странице по ссылке — своя копия
+
+    async def test_card_survives_brief_jsonb_cannot_parse(self) -> None:
+        """Бриф с \\u0000 (старые записи) jsonb не принимает: карточка не падает, а новый бриф пишется без NUL."""
+        project = await self.store.create_project({"business": "Nur\x00 Beauty", "niche": "салон"}, "nur")
+        card = await self.store.card_by_slug("nur")
+        self.assertEqual((card.name, card.niche), ("Nur Beauty", "салон"))
+        await self.store._run(lambda c: c.execute("UPDATE projects SET brief_json = %s WHERE id = %s",
+                                                  ('{"business": "a\\u0000b", "note": "\\\\u0000"}', project.id)))
+        card = await self.store.card_by_slug("nur")
+        self.assertEqual((card.name, card.niche, card.style), ("nur", "", ""))
+
+    async def test_council_logout(self) -> None:
+        login = await self.client.post("/api/council/login", headers=self.auth)
+        session = {"Cookie": f"council_session={login.cookies['council_session'].value}"}
+        self.assertEqual((await self.client.get("/api/council/state", headers=session)).status, 200)
+        out = await self.client.post("/api/council/logout", headers=session)
+        self.assertEqual(out.status, 200)
+        self.assertIn("council_session=", out.headers["Set-Cookie"])
+        self.assertIn("Max-Age=0", out.headers["Set-Cookie"])                            # куки стирается
+        self.assertEqual((await self.client.get("/api/council/state", headers=session)).status, 401)   # и на сервере забыта
+
+    async def test_reissue_project_link(self) -> None:
+        """Ссылка клиента бессрочная, поэтому её можно перевыпустить: прежняя сразу перестаёт открываться."""
+        from app.studio.links import reissue
+
+        project = await self.store.create_project(BRIEF, "bodom")
+        self.assertEqual((await self.client.get(f"/api/studio/p/{project.token}/feed")).status, 200)
+        link = await reissue(self.store, "bodom", "https://codexlab.uz")
+        self.assertTrue(link.startswith("https://codexlab.uz/studio/p/"))
+        token = link.rsplit("/", 1)[1]
+        self.assertNotEqual(token, project.token)
+        self.assertEqual((await self.client.get(f"/api/studio/p/{project.token}/feed")).status, 404)
+        self.assertEqual((await self.client.get(f"/api/studio/p/{token}/feed")).status, 200)
+        self.assertIsNone(await reissue(self.store, "nope"))
+
+    async def test_council_login_gives_httponly_session(self) -> None:
+        self.assertEqual((await self.client.post("/api/council/login")).status, 401)
+        for _ in range(8):                         # страница без сессии — не подбор: вход владельцу не закрывается
+            self.assertEqual((await self.client.get("/api/council/state")).status, 401)
+        self.assertEqual((await self.client.post("/api/council/login", headers={"Authorization": "Bearer wrong"})).status, 401)
+        login = await self.client.post("/api/council/login", headers=self.auth)
+        self.assertEqual(login.status, 200)
+        cookie = login.headers["Set-Cookie"]
+        for flag in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/api/council"):
+            self.assertIn(flag, cookie)
+        value = login.cookies["council_session"].value
+        self.assertNotIn(PASSWORD, cookie)
+        session = {"Cookie": f"council_session={value}"}
+        self.assertEqual((await self.client.get("/api/council/state", headers=session)).status, 200)
+        self.assertEqual((await self.client.get("/api/council/feed", headers=session)).status, 200)
+        self.assertEqual((await self.client.get("/api/council/state", headers={"Cookie": "council_session=forged"})).status, 401)
+        # Сессия совета — только для совета: публикация и управление проектами по-прежнему по паролю
+        self.assertEqual((await self.client.post("/api/studio/projects", json={"business": "X"}, headers=session)).status, 401)
 
     async def test_council_api_requires_password_but_project_page_by_token(self) -> None:
         project = await self.store.create_project(BRIEF, "bodom")

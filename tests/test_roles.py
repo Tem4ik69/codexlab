@@ -18,7 +18,7 @@ from app.db import MIGRATIONS, Database, Listener
 from app.news import NewsStore
 from app.storage import Storage
 from app.studio.store import StudioStore
-from app.web import StudioContext, client_ip, create_app
+from app.web import StudioContext, _internal, client_ip, create_app
 from pgdb import database_for, needs_database, test_url
 
 PASSWORD = "очень-длинный-пароль-123"
@@ -27,8 +27,10 @@ PAGE = '<!doctype html><html><body><script type="application/json" id="site-data
 # Пути для посетителей и для админки: (метод, путь). Каждый должен быть ровно на одной из машин.
 PUBLIC = [("GET", "/"), ("GET", "/prices"), ("GET", "/robots.txt"), ("GET", "/sitemap.xml"), ("GET", "/api/rate"),
           ("POST", "/api/order"), ("POST", "/api/event"), ("GET", "/sites/demo/"), ("POST", "/api/sites/demo/lead"),
-          ("GET", "/studio/p/token"), ("GET", "/api/news")]
-ADMIN = [("POST", "/api/publish"), ("GET", "/council"), ("GET", "/api/council/state"), ("GET", "/api/council/feed"),
+          ("GET", "/studio/p/token"), ("GET", "/studio/council.js"), ("GET", "/api/news")]
+ADMIN = [("POST", "/api/publish"), ("GET", "/council"), ("GET", "/council/council.js"), ("POST", "/api/council/login"),
+         ("POST", "/api/council/logout"), ("GET", "/api/council/state"),
+         ("GET", "/api/council/feed"),
          ("POST", "/api/studio/projects"), ("POST", "/api/studio/projects/1/revise"), ("POST", "/api/studio/projects/1/rate"),
          ("POST", "/api/news")]
 
@@ -62,6 +64,17 @@ class ClientIpTest(unittest.TestCase):
         self.assertEqual(client_ip(request("10.0.0.6", "5.6.7.8"), True, trusted=trusted), "10.0.0.6")      # чужая машина — не верим
         self.assertEqual(client_ip(request("10.0.0.5", "5.6.7.8"), False, trusted=trusted), "10.0.0.5")     # TRUST_PROXY=0 — не верим никому
         self.assertEqual(client_ip(request("10.0.0.5", "5.6.7.8"), True), "10.0.0.5")                      # список пуст — только 127.0.0.1
+
+    def test_health_details_only_from_inside(self) -> None:
+        """Подробный /api/health — только запросу не через прокси с этой машины или из частной сети."""
+        request = lambda remote, **headers: SimpleNamespace(remote=remote, headers=headers)
+        self.assertTrue(_internal(request("127.0.0.1")))                     # watch.sh, HEALTHCHECK образа
+        self.assertTrue(_internal(request("10.0.0.5")))                      # машина сайта → машина админки
+        self.assertTrue(_internal(request("::1")))
+        self.assertFalse(_internal(request("8.8.8.8")))                      # сервер открыт наружу напрямую
+        self.assertFalse(_internal(request("127.0.0.1", **{"X-Forwarded-For": "203.0.113.7"})))   # через Caddy
+        self.assertFalse(_internal(request("127.0.0.1", Forwarded="for=203.0.113.7")))
+        self.assertFalse(_internal(request(None)))
 
 
 @needs_database
@@ -99,6 +112,18 @@ class RoutesCase(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await self.served(web_app, method, path))
                 self.assertTrue(await self.served(admin, method, path))
                 self.assertTrue(await self.served(both, method, path))
+
+    async def test_council_script_comes_from_admin_machine(self) -> None:
+        """На странице совета вводят ADMIN_PASSWORD: её скрипт — с машины админки (/council/*), не с машины сайта."""
+        admin, web_app = TestClient(TestServer(self.app("admin"))), TestClient(TestServer(self.app("web")))
+        for client in (admin, web_app):
+            await client.start_server()
+            self.addAsyncCleanup(client.close)
+        html = await (await admin.get("/council")).text()
+        script = re.search(r'<script src="([^"]+)"', html).group(1)
+        self.assertTrue(script.startswith("/council/"), script)
+        self.assertEqual((await admin.get(script)).status, 200)
+        self.assertEqual((await web_app.get(script)).status, 404)                  # машина сайта его не отдаёт
 
     async def test_caddy_sends_admin_paths_to_admin_machine(self) -> None:
         """Caddy машины сайта и роли приложения согласны: новый адрес админки не останется без машины."""
@@ -164,6 +189,9 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
         self.token = project.token
         await NewsStore(owner).add_news("Новость", "Текст новости")
 
+        fast = mock.patch("app.studio.form_token.MIN_AGE", 0)      # заявка сразу после загрузки страницы
+        fast.start()
+        self.addCleanup(fast.stop)
         self.web_db = Database(make_conninfo(test_url(), user="codexlab_web", password=WEB_ROLE_PASSWORD), max_size=2)
         await self.web_db.open(migrate=False)
         self.addAsyncCleanup(self.web_db.close)
@@ -186,6 +214,8 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
                  ("POST", "/api/sites/bakery/lead", {"name": "Аня", "phone": "+998901234567", "message": "Торт"})]
         origin = str(self.client.make_url("")).rstrip("/")
         page = {"Origin": origin, "Referer": f"{origin}/sites/bakery/"}             # заявку сайта шлёт его страница
+        html = await (await self.client.get("/sites/bakery/")).text()
+        calls[-1][2]["token"] = re.search(r'name="wl-form-token" content="([^"]+)"', html).group(1)   # токен формы со страницы
         for method, path, body in calls:
             with self.subTest(method=method, path=path):
                 response = await self.client.request(method, path, json=body, headers=page if path.endswith("/lead") else None)

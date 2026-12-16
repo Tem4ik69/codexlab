@@ -35,6 +35,26 @@ class Project:
         return str(self.brief.get("business") or self.slug)
 
 
+@dataclass(frozen=True)
+class ProjectCard:
+    """Карточка проекта для посетителей (представление project_cards, migrations/0006): без чата и контактов клиента.
+    Машине сайта самой таблицы projects не видно — только это."""
+    id: int
+    token: str
+    slug: str
+    name: str
+    niche: str
+    style: str
+    status: str
+    version: int
+    review: float
+    rating: int
+    created_at: str
+
+
+_CARD_COLUMNS = "id, token, slug, name, niche, style, status, version, review, rating, created_at"
+
+
 def _project(row: dict[str, Any]) -> Project:
     return Project(id=row["id"], token=row["token"], slug=row["slug"], chat_id=row["chat_id"], status=row["status"],
                    brief=json.loads(row["brief_json"]), spec=json.loads(row["spec_json"]), version=row["version"],
@@ -48,6 +68,17 @@ def _message(row: dict[str, Any]) -> dict[str, Any]:
             "reply_to": row["reply_to"], "created_at": row["created_at"]}
 
 
+def _no_nul(value: Any) -> Any:
+    """Бриф без символа NUL: jsonb его не принимает, и карточка проекта (project_cards) осталась бы без названия."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {_no_nul(k): _no_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_no_nul(v) for v in value]
+    return value
+
+
 def _insert_project(conn: Conn, brief: dict[str, Any], slug_base: str, chat_id: int) -> Project:
     slug, n = slug_base, 1
     while conn.execute("SELECT 1 FROM projects WHERE slug = %s", (slug,)).fetchone():
@@ -56,7 +87,7 @@ def _insert_project(conn: Conn, brief: dict[str, Any], slug_base: str, chat_id: 
     now = utc_now()
     row = conn.execute("INSERT INTO projects (token, slug, chat_id, brief_json, created_at, updated_at) "
                        "VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
-                       (secrets.token_urlsafe(16), slug, chat_id, json.dumps(brief, ensure_ascii=False), now, now)).fetchone()
+                       (secrets.token_urlsafe(16), slug, chat_id, json.dumps(_no_nul(brief), ensure_ascii=False), now, now)).fetchone()
     assert row is not None
     return _project(row)
 
@@ -96,6 +127,30 @@ class StudioStore(PgStore):
         def work(conn: Conn) -> Project | None:
             row = conn.execute("SELECT * FROM projects WHERE token = %s", (token,)).fetchone()
             return _project(row) if row else None
+        return await self._run(work)
+
+    async def card_by_token(self, token: str) -> ProjectCard | None:
+        """Карточка проекта по ссылке клиента — для машины сайта (страница хода работ)."""
+        def work(conn: Conn) -> ProjectCard | None:
+            row = conn.execute(f"SELECT {_CARD_COLUMNS} FROM project_cards WHERE token = %s", (token,)).fetchone()
+            return ProjectCard(**row) if row else None
+        return await self._run(work)
+
+    async def card_by_slug(self, slug: str) -> ProjectCard | None:
+        """Карточка проекта по адресу сайта — для машины сайта (заявка с сайта клиента)."""
+        def work(conn: Conn) -> ProjectCard | None:
+            row = conn.execute(f"SELECT {_CARD_COLUMNS} FROM project_cards WHERE slug = %s", (slug,)).fetchone()
+            return ProjectCard(**row) if row else None
+        return await self._run(work)
+
+    async def reissue_token(self, slug: str) -> str | None:
+        """Новая ссылка на страницу хода работ: прежняя сразу перестаёт открываться. None — нет такого проекта."""
+        token = secrets.token_urlsafe(16)
+
+        def work(conn: Conn) -> str | None:
+            row = conn.execute("UPDATE projects SET token = %s, updated_at = %s WHERE slug = %s RETURNING id",
+                               (token, utc_now(), slug)).fetchone()
+            return token if row else None
         return await self._run(work)
 
     async def by_slug(self, slug: str) -> Project | None:

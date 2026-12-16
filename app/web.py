@@ -38,11 +38,11 @@ MAX_PUBLISH_BYTES = 12 * 1024 * 1024
 # (вдвое дольше, когда со всех адресов их больше порога тревоги), но не дольше AUTH_DELAY_MAX.
 # Одновременно ждут не больше AUTH_MAX_WAITING ответов: сверх этого неверный пароль сразу получает 429.
 # Честно: задержка мешает только последовательному подбору — параллельные запросы её не замечают.
-# Защищает лимит неудач на адрес (IPv6 — на сеть /48) и длинный случайный ADMIN_PASSWORD (16+ символов).
+# Защищает лимит неудач на адрес (IPv6 — на сеть /48) и длинный случайный ADMIN_PASSWORD (16+ символов:
+# короче сервер не запустится, app/config.py).
 AUTH_DELAY_STEP = 0.5
 AUTH_DELAY_MAX = 3.0
 AUTH_MAX_WAITING = 20
-AUTH_MIN_PASSWORD = 16             # короче — предупреждение в журнале при запуске
 AUTH_TOTAL_CAP = 10_000            # сколько неверных паролей за час помним со всех адресов: память не растёт без конца
 _auth_sleep = asyncio.sleep           # задержка неверного ответа; своё имя — чтобы проверки подменяли только её
 MAX_TEXT_CHARS = 20_000
@@ -208,6 +208,18 @@ def _parse_ip(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | N
     return ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
 
 
+def _internal(request: web.Request) -> bool:
+    """Запрос изнутри: не через прокси и с адреса этой машины или частной сети.
+
+    Caddy всегда ставит X-Forwarded-For (deploy/uzcloud/caddy/Caddyfile), поэтому посетитель из интернета сюда
+    не попадёт даже через Caddy на этой же машине. Изнутри — проверки выкладки и watch.sh (curl на 127.0.0.1 и на
+    частный адрес машины админки), HEALTHCHECK образа."""
+    if request.headers.get("X-Forwarded-For") is not None or request.headers.get("Forwarded") is not None:
+        return False
+    ip = _parse_ip(request.remote or "")
+    return ip is not None and (ip.is_loopback or ip.is_private)
+
+
 def _rate_key(address: str) -> str:
     """Ключ для ограничений частоты. IPv6 считаем по сети /64: провайдер выдаёт её целиком одному клиенту,
     и иначе можно было бы обходить лимиты (и подбирать пароль), просто меняя адрес внутри своей сети."""
@@ -300,9 +312,6 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
     auth_waiting = [0]                                    # сколько неверных паролей сейчас ждут ответа
     event_limit = RateLimiter(limit=30, window=600)       # счётчик воронки: до 30 событий за 10 минут с адреса
 
-    if cfg.publish_enabled and len(cfg.admin_password) < AUTH_MIN_PASSWORD:
-        log.warning("ADMIN_PASSWORD короче %s символов: задайте длинный случайный пароль", AUTH_MIN_PASSWORD)
-
     @web.middleware
     async def headers(request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
         try:
@@ -386,6 +395,10 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         return web.FileResponse(path, headers={"Cache-Control": "no-cache", "Content-Type": f"{kind}; charset=utf-8"})
 
     async def health(request: web.Request) -> web.Response:
+        # Снаружи — только «жив» и имя приложения (по нему site/index.html узнаёт свой сервер заявок).
+        # Роль машины, публикация, бот, студия и фоновые задачи — только изнутри (_internal).
+        if not _internal(request):
+            return web.json_response({"app": "codexlab-site", "ok": True}, headers={"Cache-Control": "no-store"})
         live = await site.page()
         data = {"app": "codexlab-site", "ok": True, "role": cfg.role, "publish": cfg.publish_enabled, "bot": bot_enabled,
                 "site": live.source if live else "none"}
