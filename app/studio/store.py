@@ -35,6 +35,26 @@ class Project:
         return str(self.brief.get("business") or self.slug)
 
 
+@dataclass(frozen=True)
+class ProjectCard:
+    """Карточка проекта для посетителей (представление project_cards, migrations/0006): без чата и контактов клиента.
+    Машине сайта самой таблицы projects не видно — только это."""
+    id: int
+    token: str
+    slug: str
+    name: str
+    niche: str
+    style: str
+    status: str
+    version: int
+    review: float
+    rating: int
+    created_at: str
+
+
+_CARD_COLUMNS = "id, token, slug, name, niche, style, status, version, review, rating, created_at"
+
+
 def _project(row: dict[str, Any]) -> Project:
     return Project(id=row["id"], token=row["token"], slug=row["slug"], chat_id=row["chat_id"], status=row["status"],
                    brief=json.loads(row["brief_json"]), spec=json.loads(row["spec_json"]), version=row["version"],
@@ -96,6 +116,20 @@ class StudioStore(PgStore):
         def work(conn: Conn) -> Project | None:
             row = conn.execute("SELECT * FROM projects WHERE token = %s", (token,)).fetchone()
             return _project(row) if row else None
+        return await self._run(work)
+
+    async def card_by_token(self, token: str) -> ProjectCard | None:
+        """Карточка проекта по ссылке клиента — для машины сайта (страница хода работ)."""
+        def work(conn: Conn) -> ProjectCard | None:
+            row = conn.execute(f"SELECT {_CARD_COLUMNS} FROM project_cards WHERE token = %s", (token,)).fetchone()
+            return ProjectCard(**row) if row else None
+        return await self._run(work)
+
+    async def card_by_slug(self, slug: str) -> ProjectCard | None:
+        """Карточка проекта по адресу сайта — для машины сайта (заявка с сайта клиента)."""
+        def work(conn: Conn) -> ProjectCard | None:
+            row = conn.execute(f"SELECT {_CARD_COLUMNS} FROM project_cards WHERE slug = %s", (slug,)).fetchone()
+            return ProjectCard(**row) if row else None
         return await self._run(work)
 
     async def by_slug(self, slug: str) -> Project | None:

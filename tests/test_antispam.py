@@ -262,7 +262,7 @@ class FakeSites:
         self.gate: asyncio.Event | None = None
         self.lookups = 0
 
-    async def by_slug(self, slug: str):
+    async def card_by_slug(self, slug: str):
         self.lookups += 1
         if self.gate is not None:
             await self.gate.wait()

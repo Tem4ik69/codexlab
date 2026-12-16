@@ -217,7 +217,10 @@ class WebRoleGrantsCase(unittest.IsolatedAsyncioTestCase):
                     "UPDATE orders SET delivered = 1", "SELECT * FROM subscribers", "SELECT name, phone FROM leads",
                     "UPDATE projects SET status = 'failed'", "DELETE FROM site_publications", "SELECT * FROM lessons",
                     "TRUNCATE events", "CREATE TABLE intruder (x int)", "ALTER ROLE codexlab_web SUPERUSER",
-                    "SELECT * FROM bot_states", "DELETE FROM bot_states", "SELECT * FROM chat_prefs"):
+                    "SELECT * FROM bot_states", "DELETE FROM bot_states", "SELECT * FROM chat_prefs",
+                    # projects — только id, slug, version (migrations/0006): чат, бриф с контактами, спецификация — нет
+                    "SELECT * FROM projects", "SELECT chat_id FROM projects", "SELECT brief_json FROM projects",
+                    "SELECT spec_json FROM projects", "SELECT token FROM projects", "SELECT pending FROM projects"):
             with self.subTest(sql=sql):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     await self.web_db.run(lambda conn, sql=sql: conn.execute(sql))

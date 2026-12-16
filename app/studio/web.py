@@ -21,7 +21,7 @@ from app.studio.pipeline import Studio
 from app.studio.form_token import FormTokens
 from app.studio.renderer import serve_site, site_csp
 from app.studio.spec import slugify
-from app.studio.store import Project, StudioStore
+from app.studio.store import Project, ProjectCard, StudioStore
 
 log = logging.getLogger("site.studio")
 
@@ -140,13 +140,20 @@ def agents_payload(stats: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def project_payload(p: Project, public: bool = False) -> dict[str, Any]:
-    data = {"id": p.id, "slug": p.slug, "name": p.name, "status": p.status, "version": p.version, "review": p.review,
-            "rating": p.rating, "url": f"/sites/{p.slug}/" if p.version else "", "created_at": p.created_at,
-            "style": p.brief.get("style", ""), "niche": p.brief.get("niche", "")}
-    if not public:
-        data.update({"token": p.token, "calls": p.calls, "cost_usd": round(p.cost_usd, 3), "error": p.error, "chat_id": p.chat_id})
+def project_payload(p: Project) -> dict[str, Any]:
+    """Проект для совета агентов (админка)."""
+    data = card_payload(ProjectCard(id=p.id, token=p.token, slug=p.slug, name=p.name, niche=str(p.brief.get("niche", "")),
+                                    style=str(p.brief.get("style", "")), status=p.status, version=p.version, review=p.review,
+                                    rating=p.rating, created_at=p.created_at))
+    data.update({"token": p.token, "calls": p.calls, "cost_usd": round(p.cost_usd, 3), "error": p.error, "chat_id": p.chat_id})
     return data
+
+
+def card_payload(c: ProjectCard) -> dict[str, Any]:
+    """Проект для страницы хода работ по ссылке: без ссылки-токена, чата, расходов и ошибок."""
+    return {"id": c.id, "slug": c.slug, "name": c.name, "status": c.status, "version": c.version, "review": c.review,
+            "rating": c.rating, "url": f"/sites/{c.slug}/" if c.version else "", "created_at": c.created_at,
+            "style": c.style, "niche": c.niche}
 
 
 def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, news: NewsStore | None,
@@ -242,7 +249,7 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
         ip_stamp, site_stamp = lead_limit.hit(ip), site_limit.hit(slug)
         keep_ip = keep_site = keep_token = False
         try:
-            project = await store.by_slug(slug)
+            project = await store.card_by_slug(slug)
             if project is None or not project.version:
                 return _error(404, "Сайт не найден.")
             if data.get("website"):                   # скрытое поле: его заполняют только боты
@@ -309,14 +316,14 @@ def setup_studio(app: web.Application, *, store: StudioStore, studio: Studio, ne
 
     async def public_feed(request: web.Request) -> web.Response:
         token = request.match_info["token"]
-        project = await store.by_token(token) if TOKEN.match(token) else None
+        project = await store.card_by_token(token) if TOKEN.match(token) else None
         if project is None:
             return _error(404, "Проект не найден.")
         try:
             after = int(request.query.get("after", "0"))
         except ValueError:
             after = 0
-        return web.json_response({"ok": True, "project": project_payload(project, public=True),
+        return web.json_response({"ok": True, "project": card_payload(project),
                                   "agents": agents_payload(await store.agent_stats()),
                                   "messages": await store.messages(project.id, after, 300), "tasks": await store.tasks(project.id)},
                                  headers={"Cache-Control": "no-store"})
