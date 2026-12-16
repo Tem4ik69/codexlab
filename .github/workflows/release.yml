@@ -389,6 +389,11 @@ jobs:
             put YANDEX_VERIFICATION "$YANDEX_VERIFICATION"
             put BING_SITE_VERIFICATION "$BING_SITE_VERIFICATION"
           }
+          # Короче 16 символов машина админки не запустится (app/config.py) — стоп до записи настроек
+          if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -lt 16 ]; then
+            echo "::error::Секрет ADMIN_PASSWORD короче 16 символов — задайте длинный случайный пароль"
+            exit 1
+          fi
           # Машине сайта — ни бота, ни пароля админки, ни ключей: они ей не нужны
           { common; put INDEXNOW 0; } | ssh web 'umask 077; mkdir -p /opt/codexlab/env; cat > /opt/codexlab/env/app.env'
           {
