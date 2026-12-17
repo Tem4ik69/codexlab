@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import hmac
 import ipaddress
@@ -24,7 +23,7 @@ from app.health import Health
 from app.news import NewsStore
 from app.rates import RateService
 from app import seo
-from app.site_content import SiteContent, SiteStore
+from app.site_content import ForeignScript, SiteContent, SiteStore, script_hashes
 from app.storage import Storage
 from app.studio.pipeline import Studio
 from app.studio.store import StudioStore
@@ -94,29 +93,12 @@ SECURITY_HEADERS = {
 }
 
 
-# Встроенный <script> без type или с type JavaScript. JSON-блоки (application/json, ld+json) браузер не выполняет.
-_INLINE_SCRIPT = re.compile(r"<script(\s[^>]*)?>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
-_SCRIPT_TYPE = re.compile(r"""\btype\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
-_JS_TYPES = {"", "text/javascript", "application/javascript", "module"}
+def site_page_csp(html: str, allowed: frozenset[str] | None = None) -> str:
+    """CSP страницы сайта: как в SECURITY_HEADERS, но script-src разрешает её скрипты по хешам.
 
-
-def inline_script_hashes(html: str) -> list[str]:
-    """Хеши 'sha256-…' всех исполняемых встроенных скриптов страницы — для script-src в CSP."""
-    hashes: list[str] = []
-    for match in _INLINE_SCRIPT.finditer(html):
-        attrs, code = match.group(1) or "", match.group(2)
-        kind = _SCRIPT_TYPE.search(attrs)
-        if (kind.group(1).lower() if kind else "") not in _JS_TYPES or re.search(r"\bsrc\s*=", attrs, re.IGNORECASE):
-            continue
-        digest = "'sha256-" + base64.b64encode(hashlib.sha256(code.encode("utf-8")).digest()).decode("ascii") + "'"
-        if digest not in hashes:
-            hashes.append(digest)
-    return hashes
-
-
-def site_page_csp(html: str) -> str:
-    """CSP страницы сайта: как в SECURITY_HEADERS, но script-src разрешает только её собственные скрипты по хешам."""
-    hashes = " ".join(inline_script_hashes(html))
+    allowed — хеши скриптов файла из git: скрипт страницы не из этого списка не разрешается, даже если он в ней есть.
+    """
+    hashes = " ".join(h for h in script_hashes(html) if allowed is None or h in allowed)
     return SECURITY_HEADERS["Content-Security-Policy"].replace(
         "script-src 'self';", f"script-src 'self' {hashes};" if hashes else "script-src 'self';", 1)
 
@@ -326,7 +308,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
 
     page_cache: dict[object, object] = {}
 
-    async def load_page() -> tuple[str, seo.PageMeta, float] | None:
+    async def load_page() -> tuple[str, seo.PageMeta, float, frozenset[str]] | None:
         """Страница и её настройки для поисковиков. Новая — после релиза (файл) или публикации из админки (база)."""
         live = await site.page()
         if live is None:
@@ -334,7 +316,7 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         if page_cache.get("key") != live.key:
             page_cache.clear()
             page_cache.update(key=live.key)
-        return live.text, live.meta, live.modified
+        return live.text, live.meta, live.modified, live.scripts
 
     def site_base(request: web.Request, meta: seo.PageMeta | None) -> str:
         """Адрес сайта для robots.txt и sitemap.xml: из админки («Адрес сайта»), иначе PUBLIC_URL, иначе адрес запроса."""
@@ -355,12 +337,12 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         loaded = await load_page()
         if loaded is None:
             return web.Response(status=503, text="Сайт ещё не загружен: положите index.html в папку site.")
-        page, meta, _ = loaded
+        page, meta, _, scripts = loaded
         variant = page_cache.get((name, lang))
         if not isinstance(variant, tuple):
             html = seo.localize_page(page, lang, meta, verify, name)
             body = html.encode("utf-8")
-            variant = page_cache[(name, lang)] = (body, '"' + hashlib.sha256(body).hexdigest()[:32] + '"', site_page_csp(html))
+            variant = page_cache[(name, lang)] = (body, '"' + hashlib.sha256(body).hexdigest()[:32] + '"', site_page_csp(html, scripts))
         body, etag, csp = variant
         headers = {"Cache-Control": "no-cache", "ETag": etag, "Content-Security-Policy": csp}
         if etag in request.headers.get("If-None-Match", ""):    # страница не менялась — браузер берёт свою копию
@@ -584,12 +566,19 @@ def create_app(cfg: Config, storage: Storage, on_new_order: Callable[[], None],
         if not html.lstrip()[:15].lower().startswith("<!doctype html") or 'id="site-js"' not in html or 'id="site-data"' not in html:
             return _json_error(400, "Это не страница сайта.")
 
-        try:
-            number, whole = await site.publish(html)
-        except ValueError:
-            return _json_error(400, "В странице нет данных сайта.")
         ip = client_ip(request, cfg.trust_proxy, cfg.trusted_proxies)
         digest = hashlib.sha256(raw).hexdigest()[:12]
+        try:
+            number, whole = await site.publish(html)
+        except ForeignScript:
+            # Пароль верный, а в странице код не из git: так публикует не админка, а тот, кто узнал пароль.
+            log.warning("публикация отклонена: скрипт не из git, адрес %s, %s байт, sha256 %s", ip, len(raw), digest)
+            on_admin_action(f"🚨 Публикация отклонена: в странице скрипт, которого нет в версии сайта из git\n"
+                            f"Адрес: {ip}\nРазмер: {len(raw)} байт, sha256 {digest}\n\nАдминка такие страницы не собирает. "
+                            f"Если публиковали не вы: смените ADMIN_PASSWORD.")
+            return _json_error(400, "В странице скрипт, которого нет в версии сайта: обновите админку и опубликуйте снова.")
+        except ValueError:
+            return _json_error(400, "В странице нет данных сайта.")
         kept = "страница целиком" if whole else "только тексты и цены: админка была открыта на прежней версии сайта"
         log.info("сайт обновлён из админки: публикация №%s (%s), адрес %s, %s байт, sha256 %s", number, kept, ip, len(raw), digest)
         on_admin_action(f"🔐 Сайт опубликован из админки\nПубликация №{number}: {kept}\nАдрес: {ip}\n"
