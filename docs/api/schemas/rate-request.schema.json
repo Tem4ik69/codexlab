@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/rate-request.schema.json",
+  "title": "POST /api/studio/projects/{id}/rate",
+  "type": "object",
+  "required": [
+    "rating"
+  ],
+  "properties": {
+    "rating": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+    }
+  }
+}

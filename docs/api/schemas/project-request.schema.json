@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/project-request.schema.json",
+  "title": "POST /api/studio/projects — новый проект студии",
+  "type": "object",
+  "required": [
+    "business"
+  ],
+  "properties": {
+    "business": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 60
+    },
+    "niche": {
+      "type": "string",
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 600
+    },
+    "audience": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "style": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "colors": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "city": {
+      "type": "string",
+      "maxLength": 60
+    },
+    "lang": {
+      "enum": [
+        "ru",
+        "uz",
+        "en"
+      ]
+    },
+    "contacts": {
+      "type": "object",
+      "properties": {
+        "phone": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "telegram": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "instagram": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "hours": {
+          "type": "string",
+          "maxLength": 120
+        }
+      }
+    }
+  }
+}

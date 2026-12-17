@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/lead-response.schema.json",
+  "title": "POST /api/sites/{slug}/lead — заявка принята",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "token": {
+      "type": "string",
+      "description": "Токен для следующей заявки с той же страницы; ловушке не выдаётся"
+    }
+  },
+  "required": [
+    "ok"
+  ],
+  "additionalProperties": false
+}

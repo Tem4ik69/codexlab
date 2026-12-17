@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/lead-request.schema.json",
+  "title": "POST /api/sites/{slug}/lead — заявка с сайта клиента",
+  "type": "object",
+  "required": [
+    "name",
+    "phone",
+    "token"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "phone": {
+      "type": "string",
+      "description": "Не меньше 7 цифр"
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "token": {
+      "type": "string",
+      "description": "Одноразовый токен формы из <meta name=\"wl-form-token\">"
+    },
+    "website": {
+      "type": "string",
+      "description": "Ловушка для ботов"
+    }
+  }
+}

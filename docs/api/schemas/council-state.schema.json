@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/council-state.schema.json",
+  "title": "GET /api/council/state",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "agents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "emoji": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "level": {
+            "type": "integer"
+          },
+          "lessons": {
+            "type": "integer"
+          },
+          "messages": {
+            "type": "integer"
+          },
+          "projects": {
+            "type": "integer"
+          },
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "emoji",
+          "role",
+          "level",
+          "lessons",
+          "messages",
+          "projects",
+          "rating"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "projects": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "$ref": "project.schema.json"
+      }
+    },
+    "lessons": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object"
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "maxItems": 60,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "from_agent",
+          "to_agent",
+          "title",
+          "status",
+          "created_at"
+        ]
+      }
+    }
+  },
+  "required": [
+    "ok",
+    "agents",
+    "projects",
+    "lessons",
+    "tasks"
+  ],
+  "additionalProperties": false
+}
