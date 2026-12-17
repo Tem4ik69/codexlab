@@ -6,6 +6,10 @@
 - данные файла из git в эту минуту — от них считается, что именно меняли в админке;
 - саму страницу — если её собрал тот же код, что сейчас в git.
 
+Скрипты страницы — только из git. Публикацию того же кода, где есть скрипт, которого нет в файле из git,
+сервер отклоняет (ForeignScript): так даже с утёкшим паролем админки свой код на сайт не поставить. А CSP
+страницы разрешает только скрипты файла из git (LivePage.scripts) — и для публикаций, сохранённых раньше.
+
 Что видит посетитель:
 - публикаций нет — страницу из git;
 - файл в git не менялся с последней публикации — опубликованную страницу целиком: разметка, заголовки и
@@ -22,6 +26,7 @@ CHECK_EVERY секунд, тот, кто опубликовал, — сразу.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -45,6 +50,48 @@ DATA_START = '<script type="application/json" id="site-data">'
 _CSS = re.compile(r'<style id="site-css">(.*?)</style>', re.S)
 _JS = re.compile(r'<script id="site-js">(.*?)</script>', re.S)
 _MISSING = object()
+_SCRIPT_OPEN = re.compile(r"<script\b([^>]*)>", re.IGNORECASE)
+_SCRIPT_CLOSE = re.compile(r"</script", re.IGNORECASE)
+_SCRIPT_TYPE = re.compile(r"""\btype\s*=\s*["']?\s*([^"'\s>;]+)""", re.IGNORECASE)
+_SCRIPT_SRC = re.compile(r"\bsrc\s*=", re.IGNORECASE)
+DATA_TYPES = {"application/json", "application/ld+json"}     # такие блоки браузер не выполняет
+
+
+class ForeignScript(ValueError):
+    """В присланной странице скрипт, которого нет в файле из git."""
+
+
+# ---------- скрипты страницы ----------
+def page_scripts(page: str) -> list[tuple[str, str]]:
+    """Исполняемые скрипты страницы: (атрибуты, код). Блоки данных (DATA_TYPES) — не в счёт.
+
+    Скрипт кончается на первом «</script» — как у браузера; тип с параметрами («text/javascript; …»)
+    браузер тоже выполняет, поэтому скриптом считается всё, что не блок данных.
+    """
+    found: list[tuple[str, str]] = []
+    pos = 0
+    while (start := _SCRIPT_OPEN.search(page, pos)) is not None:
+        end = _SCRIPT_CLOSE.search(page, start.end())
+        attrs, code = start.group(1), page[start.end():end.start() if end else len(page)]
+        kind = _SCRIPT_TYPE.search(attrs)
+        if (kind.group(1).lower() if kind else "") not in DATA_TYPES:
+            found.append((attrs, code))
+        if end is None:
+            break
+        pos = end.end()
+    return found
+
+
+def script_hashes(page: str) -> list[str]:
+    """Хеши 'sha256-…' встроенных скриптов страницы — для script-src в CSP."""
+    hashes: list[str] = []
+    for attrs, code in page_scripts(page):
+        if _SCRIPT_SRC.search(attrs):
+            continue
+        digest = "'sha256-" + base64.b64encode(hashlib.sha256(code.encode("utf-8")).digest()).decode("ascii") + "'"
+        if digest not in hashes:
+            hashes.append(digest)
+    return hashes
 
 
 # ---------- данные страницы ----------
@@ -175,6 +222,7 @@ class LivePage:
     modified: float               # время последнего изменения: файла из git или публикации — для sitemap
     source: str                   # git — только файл; published — публикация целиком; merged — файл и правки админки
     key: str                      # меняется вместе со страницей — для кешей
+    scripts: frozenset[str] = frozenset()   # хеши скриптов, которые разрешает CSP: из файла в git
 
     @property
     def data(self) -> dict[str, Any]:
@@ -265,7 +313,8 @@ class SiteContent:
     async def publish(self, html: str) -> tuple[int, bool]:
         """Запоминает публикацию из админки. Возвращает (номер, сохранена ли страница целиком).
 
-        ValueError — в странице нет данных сайта.
+        ValueError — в странице нет данных сайта; ForeignScript — в странице того же кода скрипт не из git.
+        Страница прежней версии кода сохраняется только данными, её скрипты на сайт не попадают.
         """
         if self._store is None:
             raise RuntimeError("публикация без базы невозможна")
@@ -274,6 +323,10 @@ class SiteContent:
             raise ValueError("в странице нет данных сайта (блок site-data)")
         git = self._git()
         same_code = git is not None and code_of(html) == code_of(git.text)
+        if same_code and git is not None:
+            known = page_scripts(git.text)
+            if any(script not in known for script in page_scripts(html)):
+                raise ForeignScript("в странице скрипт, которого нет в версии сайта из git")
         number = await self._store.add(data=data, base=(data_block(git.text) or {}) if git else {},
                                        html=html if same_code else None, template_sha=git.sha if git else "")
         self.invalidate()
@@ -301,4 +354,5 @@ def _compose(git: _GitPage | None, publication: Publication | None, key: str) ->
         modified = max(git.mtime, _timestamp(publication.created_at))
     else:
         return None
-    return LivePage(text=text, meta=seo.read_meta(text), modified=modified, source=source, key=key)
+    allowed = frozenset(script_hashes(git.text if git is not None else text))
+    return LivePage(text=text, meta=seo.read_meta(text), modified=modified, source=source, key=key, scripts=allowed)
