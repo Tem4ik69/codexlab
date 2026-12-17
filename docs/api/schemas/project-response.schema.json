@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/project-response.schema.json",
+  "title": "POST /api/studio/projects — проект создан",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "project": {
+      "$ref": "project.schema.json"
+    }
+  },
+  "required": [
+    "ok",
+    "project"
+  ],
+  "additionalProperties": false
+}

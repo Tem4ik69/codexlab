@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/rate.schema.json",
+  "title": "GET /api/rate — курс доллара NBU",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "usd": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "date": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "ok",
+    "usd",
+    "date",
+    "source"
+  ],
+  "additionalProperties": false
+}

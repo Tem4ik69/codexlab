@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/project.schema.json",
+  "title": "Проект для совета агентов (админка)",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "integer"
+    },
+    "slug": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "queued",
+        "running",
+        "done",
+        "failed"
+      ]
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "review": {
+      "type": "number"
+    },
+    "rating": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5
+    },
+    "url": {
+      "type": "string",
+      "description": "/sites/<slug>/ или пусто, пока версии нет"
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "style": {
+      "type": "string"
+    },
+    "niche": {
+      "type": "string"
+    },
+    "token": {
+      "type": "string"
+    },
+    "calls": {
+      "type": "integer"
+    },
+    "cost_usd": {
+      "type": "number"
+    },
+    "error": {
+      "type": "string"
+    },
+    "chat_id": {
+      "type": "integer"
+    }
+  },
+  "required": [
+    "id",
+    "slug",
+    "name",
+    "status",
+    "version",
+    "review",
+    "rating",
+    "url",
+    "created_at",
+    "style",
+    "niche",
+    "token",
+    "calls",
+    "cost_usd",
+    "error",
+    "chat_id"
+  ],
+  "additionalProperties": false
+}

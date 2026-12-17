@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/rate-response.schema.json",
+  "title": "POST /api/studio/projects/{id}/rate — оценка принята",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "lessons_changed": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "ok",
+    "lessons_changed"
+  ],
+  "additionalProperties": false
+}

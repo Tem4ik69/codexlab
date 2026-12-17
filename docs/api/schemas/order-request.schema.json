@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/order-request.schema.json",
+  "title": "POST /api/order — заявка с сайта",
+  "type": "object",
+  "required": [
+    "id",
+    "brief",
+    "text"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{8,64}$",
+      "description": "Номер заявки браузера: повтор с тем же id не создаёт дубль"
+    },
+    "brief": {
+      "type": "object",
+      "description": "Ответы конструктора ТЗ. Сервер читает name, phone, tg, type; весь объект хранит как есть (до 64 КБ)",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "phone": {
+          "type": "string"
+        },
+        "tg": {
+          "type": "string"
+        }
+      }
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000,
+      "description": "Текст ТЗ"
+    },
+    "estimate": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Вилка цены из браузера; в v0 сервер её не пересчитывает (этап 1)",
+      "properties": {
+        "lo": {
+          "type": "number"
+        },
+        "hi": {
+          "type": "number"
+        },
+        "wl": {
+          "type": "number"
+        },
+        "wh": {
+          "type": "number"
+        },
+        "over": {
+          "type": "boolean"
+        }
+      }
+    },
+    "sentAt": {
+      "type": "string",
+      "description": "Время в браузере; сервер не читает"
+    },
+    "website": {
+      "type": "string",
+      "description": "Ловушка для ботов: человек оставляет пустым"
+    }
+  }
+}

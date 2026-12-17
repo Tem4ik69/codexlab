@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/order-response.schema.json",
+  "title": "POST /api/order — заявка принята",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "required": [
+    "ok",
+    "number"
+  ],
+  "additionalProperties": false
+}

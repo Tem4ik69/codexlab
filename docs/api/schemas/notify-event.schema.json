@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/notify-event.schema.json",
+  "title": "NOTIFY codexlab — событие машины сайта для машины админки",
+  "type": "string",
+  "enum": [
+    "order",
+    "studio"
+  ],
+  "description": "Полезная нагрузка — одно слово, без данных: что именно появилось, машина админки читает из базы"
+}
