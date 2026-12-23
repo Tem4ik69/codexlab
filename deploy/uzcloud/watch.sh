@@ -117,6 +117,14 @@ else
 fi
 echo "$summary"
 if [ -n "$hc_url" ]; then
-    curl -fsS -m 10 --retry 3 -o /dev/null --data-raw "$summary" "$hc_url$path" 2> /dev/null || true
+    # Сигнал не ушёл — строка в watch.log, без адреса (он секрет); код выхода — о машине, не о сигнале.
+    # На чужой или удалённый адрес Healthchecks отвечает 200 и «OK (not found)»
+    code=0
+    answer=$(curl -fsS -m 10 --retry 3 --data-raw "$summary" "$hc_url$path" 2> /dev/null) || code=$?
+    if [ "$code" -ne 0 ]; then
+        echo "$stamp ВНИМАНИЕ: сигнал в Healthchecks не ушёл (curl: код $code)" >&2
+    elif [[ "$answer" == *"not found"* ]]; then
+        echo "$stamp ВНИМАНИЕ: сигнал в Healthchecks не ушёл — проверки с таким адресом нет" >&2
+    fi
 fi
 exit "$rc"

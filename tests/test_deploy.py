@@ -211,14 +211,58 @@ class ReleaseFilesCase(unittest.TestCase):
         self.assertIn("caddy validate", (UZCLOUD / "release.sh").read_text(encoding="utf-8"))
 
 
+@unittest.skipUnless(shutil.which("bash"), "нужен bash")
+class ReleaseSettingsCase(unittest.TestCase):
+    """Шаг «Настройки»: испорченный адрес Healthchecks — стоп до записи на машины."""
+
+    GOOD = "https://hc-ping.com/01234567-89ab-cdef-0123-456789abcdef"
+
+    def run_step(self, **secrets):
+        with tempfile.TemporaryDirectory() as tmp:
+            ssh = Path(tmp) / "ssh"
+            ssh.write_text(f"#!/bin/sh\ncat > /dev/null\necho \"$1\" >> {tmp}/calls\n")
+            ssh.chmod(0o755)
+            block = step_block("Настройки")
+            env = {name: "" for name in re.findall(r"^          ([A-Z0-9_]+): ", block.split("run: |")[0], re.M)}
+            env |= {"PATH": f"{tmp}:{os.environ['PATH']}", "SITE_DOMAIN": "new.example", **secrets}
+            result = subprocess.run(["bash", "-c", step_script("Настройки")], env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            calls = Path(tmp) / "calls"
+            return result, calls.read_text().split() if calls.exists() else []
+
+    def test_good_addresses_pass(self):
+        result, calls = self.run_step(HC_PING_DB=self.GOOD, HC_PING_CHECK=self.GOOD,
+                                      HC_PING_WEB=self.GOOD, HC_PING_ADMIN=self.GOOD)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("admin", calls)
+
+    def test_no_addresses_pass_with_warning(self):
+        result, _ = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::warning::Нет секретов HC_PING_DB", result.stdout)
+
+    def test_broken_address_stops_before_machines(self):
+        broken = [self.GOOD[:30] + "\r\n" + self.GOOD[30:], self.GOOD + "\n", " " + self.GOOD,
+                  self.GOOD[:-1], self.GOOD + "/start", "http" + self.GOOD[5:]]
+        for name in ["HC_PING_DB", "HC_PING_CHECK", "HC_PING_WEB", "HC_PING_ADMIN"]:
+            for value in broken:
+                with self.subTest(name=name, value=value):
+                    result, calls = self.run_step(**{name: value})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"::error::Секрет {name}", result.stdout)
+                    self.assertEqual(calls, [])
+
+
 class PingHandler(BaseHTTPRequestHandler):
     hits: list[tuple[str, str]] = []
+    answer = b"OK"
 
     def do_POST(self):  # noqa: N802
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         PingHandler.hits.append((self.path, body))
         self.send_response(200)
         self.end_headers()
+        self.wfile.write(PingHandler.answer)
 
     def log_message(self, *args):
         pass
@@ -230,6 +274,7 @@ class BackupSignalsCase(unittest.TestCase):
 
     def setUp(self):
         PingHandler.hits = []
+        PingHandler.answer = b"OK"
         self.server = HTTPServer(("127.0.0.1", 0), PingHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.home = Path(tempfile.mkdtemp())
@@ -276,6 +321,22 @@ class BackupSignalsCase(unittest.TestCase):
         self.assertNotEqual(self.backup("db").returncode, 0)
         self.assertEqual(PingHandler.hits, [])
 
+    def test_lost_signal_is_logged_without_address(self):
+        """Адрес с разрывом строки (как 23.12.2026) — копия идёт дальше, в журнале — предупреждение."""
+        env_file = self.home / "env" / "backup.env"
+        env_file.write_text(re.sub(r"HC_PING_DB=.*", "HC_PING_DB=$'https://hc-ping.example/se\\r\\ncret'", env_file.read_text()))
+        result = self.backup("db")
+        self.assertIn("сигнал в Healthchecks не ушёл (curl: код 3)", result.stderr)
+        self.assertIn("база не запущена", result.stdout + result.stderr)
+        self.assertNotIn("hc-ping.example", result.stdout + result.stderr)
+
+    def test_deleted_check_is_logged(self):
+        PingHandler.answer = b"OK (not found)"
+        self.assertIn("проверки с таким адресом нет", self.backup("db").stderr)
+
+    def test_delivered_signal_is_silent(self):
+        self.assertNotIn("Healthchecks", self.backup("db").stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -302,6 +363,7 @@ class WatchCase(unittest.TestCase):
 
     def setUp(self):
         PingHandler.hits = []
+        PingHandler.answer = b"OK"
         self.servers = []
         self.ping = self._serve(PingHandler, "127.0.0.1", 0)
         self.web = self._serve(HealthHandler, "127.0.0.1", 0, role="web", bot=False)
@@ -377,4 +439,16 @@ class WatchCase(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)    # админки нет — сбой, но слать некуда
         self.assertEqual(PingHandler.hits, [])
         self.assertIn("ОШИБКА web", result.stdout)
+
+    def test_lost_signal_is_logged(self):
+        self._serve(HealthHandler, "127.0.0.2", self.port, role="admin", bot=True)
+        PingHandler.answer = b"OK (not found)"
+        result = self.watch("web")
+        self.assertEqual(result.returncode, 0)       # код — о машине, не о сигнале
+        self.assertIn("проверки с таким адресом нет", result.stderr)
+        (self.home / "env" / "watch.env").write_text("HC_PING_WATCH=http://127.0.0.1:1/secret\n")
+        result = self.watch("web")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("сигнал в Healthchecks не ушёл", result.stderr)
+        self.assertNotIn("/secret", result.stdout + result.stderr)
 
