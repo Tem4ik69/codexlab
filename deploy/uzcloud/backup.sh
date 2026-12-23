@@ -88,7 +88,7 @@ finish() {
         hc_ping /fail "ОШИБКА: $what прервался с кодом $rc — подробности в /opt/codexlab/backup/backup.log"
     fi
     if [ -n "$plain" ]; then rm -f "$plain"; fi
-    if [ -n "$check_box" ]; then docker rm -f "$check_box" > /dev/null 2>&1 || true; fi
+    if [ -n "$check_box" ]; then docker rm -fv "$check_box" > /dev/null 2>&1 || true; fi
     if [ -n "$check_dir" ]; then rm -rf "$check_dir"; fi
 }
 trap finish EXIT
@@ -217,8 +217,9 @@ case "$what" in
 
         # Временная база: без сети, вход без пароля — только изнутри
         # контейнера; удаляется вместе с данными при любом исходе
+        # (-v: данные образа — в анонимном томе, без -v он остаётся на диске)
         check_box=codexlab-restore-check
-        docker rm -f "$check_box" > /dev/null 2>&1 || true
+        docker rm -fv "$check_box" > /dev/null 2>&1 || true
         docker run -d --rm --name "$check_box" --network none --memory 512m \
             -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=restore_check \
             "$PG_IMAGE" -c shared_buffers=64MB -c fsync=off -c synchronous_commit=off \
