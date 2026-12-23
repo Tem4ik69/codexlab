@@ -394,6 +394,15 @@ jobs:
             echo "::error::Секрет ADMIN_PASSWORD короче 16 символов — задайте длинный случайный пароль"
             exit 1
           fi
+          # Адрес сигнала с разрывом строки или пробелом curl отвергает — тревог не будет, и никто
+          # не заметит (так было до 23.12.2026). Тоже стоп до записи настроек
+          ping_re='^https://hc-ping\.com/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+          for name in HC_PING_DB HC_PING_CHECK HC_PING_WEB HC_PING_ADMIN; do
+            if [ -n "${!name}" ] && ! [[ ${!name} =~ $ping_re ]]; then
+              echo "::error::Секрет $name — не адрес вида https://hc-ping.com/<код проверки>: скопируйте его заново, одной строкой (deploy/uzcloud/README.md)"
+              exit 1
+            fi
+          done
           # Машине сайта — ни бота, ни пароля админки, ни ключей: они ей не нужны
           { common; put INDEXNOW 0; } | ssh web 'umask 077; mkdir -p /opt/codexlab/env; cat > /opt/codexlab/env/app.env'
           {

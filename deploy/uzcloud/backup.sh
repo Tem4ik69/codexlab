@@ -67,10 +67,18 @@ case "$what" in
     check) hc_url=${HC_PING_CHECK:-} ;;
 esac
 hc_sent=0
-# hc_ping <"" | /start | /fail> [текст] — сбой связи с Healthchecks копию не останавливает
+# hc_ping <"" | /start | /fail> [текст] — сбой связи с Healthchecks копию не останавливает,
+# но пишется в журнал (без адреса — он секрет). На чужой или удалённый адрес Healthchecks
+# отвечает 200 и «OK (not found)» — это тоже «не ушёл»
 hc_ping() {
     if [ -z "$hc_url" ]; then return 0; fi
-    curl -fsS -m 10 --retry 3 -o /dev/null --data-raw "${2:-}" "$hc_url$1" 2> /dev/null || true
+    local answer code=0
+    answer=$(curl -fsS -m 10 --retry 3 --data-raw "${2:-}" "$hc_url$1" 2> /dev/null) || code=$?
+    if [ "$code" -ne 0 ]; then
+        echo "$(date -Iseconds) ВНИМАНИЕ: сигнал в Healthchecks не ушёл (curl: код $code)" >&2
+    elif [[ "$answer" == *"not found"* ]]; then
+        echo "$(date -Iseconds) ВНИМАНИЕ: сигнал в Healthchecks не ушёл — проверки с таким адресом нет" >&2
+    fi
 }
 hc_ping /start
 
