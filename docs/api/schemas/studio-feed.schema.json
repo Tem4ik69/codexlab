@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/studio-feed.schema.json",
+  "title": "GET /api/studio/p/{token}/feed — ход работ по ссылке",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "project": {
+      "$ref": "project-card.schema.json"
+    },
+    "agents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "emoji": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "level": {
+            "type": "integer"
+          },
+          "lessons": {
+            "type": "integer"
+          },
+          "messages": {
+            "type": "integer"
+          },
+          "projects": {
+            "type": "integer"
+          },
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "emoji",
+          "role",
+          "level",
+          "lessons",
+          "messages",
+          "projects",
+          "rating"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "messages": {
+      "type": "array",
+      "maxItems": 300,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "channel",
+          "agent",
+          "kind",
+          "content",
+          "created_at"
+        ]
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "from_agent",
+          "to_agent",
+          "title",
+          "status",
+          "created_at"
+        ]
+      }
+    }
+  },
+  "required": [
+    "ok",
+    "project",
+    "agents",
+    "messages",
+    "tasks"
+  ],
+  "additionalProperties": false
+}

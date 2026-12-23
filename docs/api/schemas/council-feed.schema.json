@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/council-feed.schema.json",
+  "title": "GET /api/council/feed",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "messages": {
+      "type": "array",
+      "maxItems": 300,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "channel",
+          "agent",
+          "kind",
+          "content",
+          "created_at"
+        ]
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "from_agent",
+          "to_agent",
+          "title",
+          "status",
+          "created_at"
+        ]
+      }
+    }
+  },
+  "required": [
+    "ok",
+    "messages",
+    "tasks"
+  ],
+  "additionalProperties": false
+}

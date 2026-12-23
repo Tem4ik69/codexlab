@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/error.schema.json",
+  "title": "Ошибка: любой ответ 4xx/5xx служебного и публичного API",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "const": false
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Текст для человека, по-русски"
+    }
+  },
+  "required": [
+    "ok",
+    "error"
+  ],
+  "additionalProperties": false
+}

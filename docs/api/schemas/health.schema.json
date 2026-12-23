@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexlab.uz/docs/api/schemas/health.schema.json",
+  "title": "GET /api/health",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "app": {
+          "const": "codexlab-site"
+        },
+        "ok": {
+          "const": true
+        }
+      },
+      "required": [
+        "app",
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "app": {
+          "const": "codexlab-site"
+        },
+        "ok": {
+          "const": true
+        },
+        "role": {
+          "enum": [
+            "all",
+            "web",
+            "admin"
+          ]
+        },
+        "publish": {
+          "type": "boolean"
+        },
+        "bot": {
+          "type": "boolean"
+        },
+        "site": {
+          "enum": [
+            "git",
+            "published",
+            "merged",
+            "none"
+          ]
+        },
+        "studio": {
+          "enum": [
+            "claude",
+            "offline"
+          ]
+        },
+        "tasks": {
+          "type": "object",
+          "additionalProperties": {
+            "enum": [
+              "ok",
+              "stale",
+              "down"
+            ]
+          }
+        }
+      },
+      "required": [
+        "app",
+        "ok",
+        "role",
+        "publish",
+        "bot",
+        "site"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}
